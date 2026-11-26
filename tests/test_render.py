@@ -1,0 +1,50 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import main
+from support import completion, node, record, report_data, settings, write_logs
+from src.agent import APTHunterAgent
+from src.schema import AttackChainReport
+
+
+class RenderTests(unittest.TestCase):
+    def test_safe_and_copyable_markdown(self):
+        row = record("ref", "2025-01-01T08:02:00+08:00")
+        description = r"C:\Windows\cmd.exe {1234-ABCD} <script> [link](example) **bold**"
+        data = report_data([node(row, description=description)])
+        data["incident_summary"] = "# external heading"
+        markdown = main.render_report(AttackChainReport.model_validate(data))
+        self.assertIn(row["timestamp"], markdown)
+        self.assertIn(r"C:\Windows\cmd.exe {1234-ABCD}", markdown)
+        self.assertIn("&lt;script&gt;", markdown)
+        for text in (r"\-", r"\+", r"\{", "[link]", "**bold**", "\n# external"):
+            self.assertNotIn(text, markdown)
+
+    def test_cli_writes_trace_and_structured_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            row = record("ref")
+            report = report_data([node(row)])
+            alert = dict(rule_name="sample", severity="high", matched_log_id="ref",
+                         host=row["host"], timestamp=row["timestamp"], summary="sample alert")
+            logs = write_logs(directory, [row])
+            output = Path(directory) / "report.md"
+            client = Mock()
+            client.chat.completions.create.side_effect = [completion(), completion(json.dumps(report))]
+            with patch("main.Settings.load", return_value=settings(directory)) as load, patch(
+                "main.APTHunterAgent", side_effect=lambda engine, config: APTHunterAgent(engine, config, client)
+            ):
+                status = main.main(["--no-env-file", "--log-path", str(logs), "--alert", json.dumps(alert),
+                                    "--output", str(output)])
+                load.assert_called_once_with(None)
+            self.assertEqual(status, 0)
+            self.assertTrue(output.is_file())
+            trace = json.loads(output.with_suffix(".trace.json").read_text(encoding="utf-8"))
+            exported = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(trace["report"], exported)
+            self.assertEqual(trace["initial_alert"], alert)
+            self.assertEqual(trace["tool_calls"][0]["returned_count"], 1)
+            self.assertGreaterEqual(trace["tool_calls"][0]["duration_ms"], 0)
+            self.assertEqual(trace["model_requests"][-1]["usage"]["total_tokens"], 30)

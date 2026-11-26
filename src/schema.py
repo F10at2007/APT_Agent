@@ -49,6 +49,11 @@ class LogRecord(StrictModel):
     src_ip: str | None = None
     dst_ip: str | None = None
     channel: str | None = None
+    image: str | None = None
+    parent_image: str | None = None
+    share_name: str | None = None
+    relative_target_name: str | None = None
+    service_name: str | None = None
     process_guid: str | None = None
     parent_process_guid: str | None = None
     pid: str | None = None
@@ -80,6 +85,7 @@ class EvidenceNode(StrictModel):
     description: NonEmptyStr
     supporting_log_ids: list[NonEmptyStr] = Field(min_length=1)
     confidence: Literal["high", "medium", "low"]
+    clock_skew_note: NonEmptyStr | None = None
 
 
 class AttackChainReport(StrictModel):

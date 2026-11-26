@@ -19,17 +19,22 @@ class Settings(BaseModel):
     base_url: str
     api_key: SecretStr
     model_name: str
+    disable_thinking: bool = False
+    request_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     log_path: Path
     sigma_rules_path: Path
     max_steps: int = Field(ge=1)
 
     @classmethod
-    def load(cls, env_file: Path = PROJECT_ROOT / ".env") -> Settings:
-        load_dotenv(env_file)
+    def load(cls, env_file: Path | None = PROJECT_ROOT / ".env") -> Settings:
+        if env_file is not None:
+            load_dotenv(env_file)
         return cls(
             base_url=os.getenv("BASE_URL", "https://api.openai.com/v1").strip(),
             api_key=SecretStr(os.getenv("API_KEY", "").strip()),
             model_name=os.getenv("MODEL_NAME", "").strip(),
+            disable_thinking=os.getenv("DISABLE_THINKING", "").strip().lower() in {"1", "true", "yes", "on"},
+            request_timeout=float(os.getenv("REQUEST_TIMEOUT", "120.0")),
             log_path=PROJECT_ROOT / os.getenv("LOG_PATH", "data/logs"),
             sigma_rules_path=PROJECT_ROOT / os.getenv("SIGMA_RULES_PATH", "data/sigma_rules"),
             max_steps=int(os.getenv("MAX_STEPS", str(DEFAULT_MAX_STEPS))),

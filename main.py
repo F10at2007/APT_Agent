@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import logging
 import re
 import sys
+from string import punctuation
 from pathlib import Path
 
 import duckdb
-from openai import APIError
+from openai import APIError, APIStatusError
 
 from src.agent import APTHunterAgent
 from src.config import Settings
@@ -26,9 +28,16 @@ def _read_alert(value: str) -> InitialAlert:
 
 
 def _text(value: str) -> str:
-    one_line = " ".join(value.splitlines())
+    one_line = " ".join(value.splitlines()).strip()
+    # Escape a backslash only where Markdown could consume it as an escape.
     escaped = html.escape(one_line, quote=False)
-    return re.sub(r"([\\`*_{}\[\]()#+\-!|~])", r"\\\1", escaped)
+    escaped = re.sub(r"\\(?=[" + re.escape(punctuation) + r"])", "&#92;", escaped)
+    escaped = re.sub(r"[\x60*_\[\]|~]", lambda match: f"&#{ord(match[0])};", escaped)
+    return re.sub(
+        r"^(?:[#=+-](?=\s|$)|[-=]{2,}$|\d{1,9}[.)](?=\s))",
+        lambda match: match[0][:-1] + f"&#{ord(match[0][-1])};",
+        escaped,
+    )
 
 
 def _log_reference(value: str) -> str:
@@ -67,6 +76,7 @@ def render_report(report: AttackChainReport) -> str:
                 f"- 证据日志 ID · {log_ids}",
                 "",
                 _text(node.description),
+                *([_text(node.clock_skew_note)] if node.clock_skew_note else []),
                 "",
             ]
         )
@@ -85,12 +95,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alert", help="手动告警的 JSON 文件路径或 JSON 对象")
     parser.add_argument("--alert-index", type=int, default=1, help="自动扫描命中序号，从 1 开始")
     parser.add_argument("--output", type=Path, default=Path("report.md"), help="Markdown 报告路径")
+    parser.add_argument("--trace-output", type=Path, help="Override the default .trace.json path")
+    parser.add_argument("--no-env-file", action="store_true", help="Only use process environment settings")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
-        settings = Settings.load()
+        settings = Settings.load(None) if args.no_env_file else Settings.load()
+        report_path = args.output.with_suffix(".json")
+        trace_path = args.trace_output or args.output.with_suffix(".trace.json")
+        if len({path.resolve() for path in (args.output, report_path, trace_path)}) != 3:
+            raise ValueError("Markdown, report JSON and trace JSON need distinct output paths")
         alert = _read_alert(args.alert) if args.alert is not None else None
         with LogEngine(args.log_path or settings.log_path) as engine:
             if not engine.record_count:
@@ -106,10 +122,17 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"--alert-index 必须在 1 到 {len(alerts)} 之间")
                 alert = alerts[args.alert_index - 1]
                 print(f"调查第 {args.alert_index}/{len(alerts)} 条告警：{alert.rule_name}", flush=True)
-            report = APTHunterAgent(engine, settings).run(alert)
+            agent = APTHunterAgent(engine, settings)
+            report = agent.run(alert)
         args.output.write_text(render_report(report), encoding="utf-8")
+        report_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        trace_path.write_text(json.dumps(agent.trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"报告已生成：{args.output.resolve()}")
-    except (ValueError, OSError, duckdb.Error, APIError) as exc:
+    except APIError as exc:
+        status = f" (HTTP {exc.status_code})" if isinstance(exc, APIStatusError) else ""
+        print(f"Model request failed: {type(exc).__name__}{status}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, duckdb.Error) as exc:
         print(f"运行失败：{exc}", file=sys.stderr)
         return 1
     return 0

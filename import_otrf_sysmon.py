@@ -1,4 +1,4 @@
-"""Convert an OTRF host archive or extracted JSONL into standard Sysmon logs."""
+"""Convert an OTRF host archive or extracted JSONL into standard Windows event logs."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ DATASET_URL = (
     "https://raw.githubusercontent.com/OTRF/Security-Datasets/master/"
     f"datasets/atomic/windows/lateral_movement/host/{DATASET}.zip"
 )
+SECURITY_EVENTS = frozenset({"4624", "4625", "4648", "4688", "4697", "5140", "5145"})
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "data" / "logs" / f"otrf_{DATASET}_sysmon.jsonl"
 
 
@@ -36,7 +37,7 @@ def _optional_text(value: object) -> str | None:
     return str(value) if value is not None and value != "" else None
 
 
-def _convert(source: TextIO, member: str, output: TextIO) -> int:
+def _convert(source: TextIO, member: str, output: TextIO, *, sysmon_only: bool = False) -> int:
     count = 0
     for line_number, line in enumerate(source, start=1):
         if not line.strip():
@@ -48,35 +49,55 @@ def _convert(source: TextIO, member: str, output: TextIO) -> int:
                 raise ValueError("expected a JSON object")
             channel = str(entry.get("Channel") or "").casefold()
             provider = str(entry.get("ProviderName") or entry.get("SourceName") or "").casefold()
-            if channel != "microsoft-windows-sysmon/operational" and provider != "microsoft-windows-sysmon":
+            event_id = _optional_text(entry.get("EventID"))
+            sysmon = channel == "microsoft-windows-sysmon/operational" or provider == "microsoft-windows-sysmon"
+            security = (channel == "security" or provider == "microsoft-windows-security-auditing") and event_id in SECURITY_EVENTS
+            system = (channel == "system" or provider == "service control manager") and event_id == "7045"
+            if not sysmon and (sysmon_only or not (security or system)):
                 continue
-            stamp = entry.get("UtcTime") or entry.get("@timestamp")
-            event_id = entry.get("EventID")
-            access = str(event_id) == "10"
-            image = entry.get("SourceImage") if access else entry.get("Image")
-            parent = entry.get("ParentImage")
+            stamp = entry.get("UtcTime") or entry.get("EventTime") or entry.get("@timestamp")
+            access = sysmon and event_id == "10"
+            image = entry.get("SourceImage") if access else (
+                entry.get("Image") or entry.get("NewProcessName") or entry.get("ProcessName")
+            )
+            parent = entry.get("ParentImage") or entry.get("ParentProcessName")
+            pid = entry.get("SourceProcessId") if access else entry.get("ProcessId")
+            parent_pid = entry.get("ParentProcessId")
+            if security and event_id == "4688":
+                pid = entry.get("NewProcessId")
+                parent_pid = entry.get("ProcessId") or parent_pid
+            service_path = None
+            if (security or system) and event_id in {"4697", "7045"}:
+                service_path = entry.get("ServiceFileName") or entry.get("ImagePath")
             record = LogRecord(
                 log_id=log_id,
                 timestamp=_utc_timestamp(stamp),
                 host=entry.get("Hostname") or entry.get("Computer"),
-                event_id=str(event_id) if event_id is not None else None,
+                event_id=event_id,
                 process_name=PureWindowsPath(image).name.casefold() if image else None,
                 parent_process=PureWindowsPath(parent).name.casefold() if parent else None,
-                user=entry.get("User"),
-                command_line=entry.get("CommandLine"),
-                src_ip=entry.get("SourceIp"),
+                user=_optional_text(entry.get("User") or entry.get("TargetUserName") or entry.get("SubjectUserName")),
+                command_line=_optional_text(entry.get("CommandLine") or service_path),
+                src_ip=_optional_text(entry.get("SourceIp") or entry.get("IpAddress")),
                 dst_ip=entry.get("DestinationIp"),
-                channel=_optional_text(entry.get("Channel")),
+                channel=_optional_text(entry.get("Channel")) or (
+                    "Microsoft-Windows-Sysmon/Operational" if sysmon else "Security" if security else "System"
+                ),
+                image=_optional_text(image),
+                parent_image=_optional_text(parent),
+                share_name=_optional_text(entry.get("ShareName")),
+                relative_target_name=_optional_text(entry.get("RelativeTargetName")),
+                service_name=_optional_text(entry.get("ServiceName")),
                 process_guid=_optional_text(entry.get("SourceProcessGUID" if access else "ProcessGuid")),
                 parent_process_guid=_optional_text(entry.get("ParentProcessGuid")),
-                pid=_optional_text(entry.get("SourceProcessId" if access else "ProcessId")),
-                parent_pid=_optional_text(entry.get("ParentProcessId")),
+                pid=_optional_text(pid),
+                parent_pid=_optional_text(parent_pid),
                 target_image=_optional_text(entry.get("TargetImage")),
-                src_port=_optional_text(entry.get("SourcePort")),
+                src_port=_optional_text(entry.get("SourcePort") or entry.get("IpPort")),
                 dst_port=_optional_text(entry.get("DestinationPort")),
                 pipe_name=_optional_text(entry.get("PipeName")),
                 query_name=_optional_text(entry.get("QueryName")),
-                target_filename=_optional_text(entry.get("TargetFilename")),
+                target_filename=_optional_text(entry.get("TargetFilename") or entry.get("RelativeTargetName")),
                 raw_msg=line.rstrip("\r\n"),
             )
         except (TypeError, ValueError, OverflowError) as exc:
@@ -86,7 +107,7 @@ def _convert(source: TextIO, member: str, output: TextIO) -> int:
     return count
 
 
-def _convert_archive(archive: ZipFile, output: TextIO) -> int:
+def _convert_archive(archive: ZipFile, output: TextIO, *, sysmon_only: bool = False) -> int:
     members = [
         member for member in archive.infolist()
         if not member.is_dir() and Path(member.filename).suffix.lower() in {".json", ".jsonl", ".ndjson"}
@@ -94,15 +115,16 @@ def _convert_archive(archive: ZipFile, output: TextIO) -> int:
     count = 0
     for member in members:
         with archive.open(member) as binary, io.TextIOWrapper(binary, encoding="utf-8-sig") as source:
-            count += _convert(source, member.filename, output)
+            count += _convert(source, member.filename, output, sysmon_only=sysmon_only)
     return count
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", nargs="?", type=Path, help="Host ZIP or extracted JSONL; omit to download the sample")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    args = parser.parse_args()
+    parser.add_argument("--sysmon-only", action="store_true", help="Import only Sysmon events")
+    args = parser.parse_args(argv)
     if args.source is not None and args.source.resolve() == args.output.resolve():
         parser.exit(1, "Source and output must be different files.\n")
     temporary: Path | None = None
@@ -116,22 +138,22 @@ def main() -> int:
                 with urlopen(DATASET_URL, timeout=30) as response:
                     downloaded = io.BytesIO(response.read())
                 with ZipFile(downloaded) as archive:
-                    count = _convert_archive(archive, output)
+                    count = _convert_archive(archive, output, sysmon_only=args.sysmon_only)
             elif args.source.suffix.lower() == ".zip":
                 with ZipFile(args.source) as archive:
-                    count = _convert_archive(archive, output)
+                    count = _convert_archive(archive, output, sysmon_only=args.sysmon_only)
             else:
                 with args.source.open(encoding="utf-8-sig") as source:
-                    count = _convert(source, args.source.name, output)
+                    count = _convert(source, args.source.name, output, sysmon_only=args.sysmon_only)
         if not count:
-            raise ValueError("No Sysmon events found.")
+            raise ValueError("No supported Windows events found.")
         temporary.replace(args.output)
     except (OSError, ValueError, BadZipFile) as exc:
-        parser.exit(1, f"Sysmon import failed: {exc}\n")
+        parser.exit(1, f"Windows event import failed: {exc}\n")
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    print(f"Imported {count} Sysmon events into {args.output.resolve()}")
+    print(f"Imported {count} Windows events into {args.output.resolve()}")
     return 0
 
 

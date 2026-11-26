@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
+from time import perf_counter, sleep
 from typing import cast
 
-from openai import OpenAI
-from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam
+from openai import APIConnectionError, APIError, APIStatusError, OpenAI
+from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageParam
 from pydantic import ValidationError
 
 from .config import DEFAULT_QUERY_LIMIT, Settings
@@ -17,6 +19,9 @@ from .schema import AttackChainReport, InitialAlert, LogRecord, parse_timestamp
 from .tools import RAW_LOG_TOOLS, TOOLS_SCHEMA, LogTools
 
 TOOL_TEXT_LIMIT = 2000
+MAX_REQUEST_RETRIES = 2
+SAME_HOST_SKEW = timedelta(seconds=5)
+JSON_FENCE = re.compile(r"\A\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\Z", re.IGNORECASE | re.DOTALL)
 
 
 def _assistant_turn(message: ChatCompletionMessage) -> ChatCompletionMessageParam:
@@ -51,10 +56,26 @@ class APTHunterAgent:
         self.settings = settings
         self.tools = LogTools(log_engine)
         self.client = client
+        self.trace: dict[str, object] = {}
+        self._tool_trace: list[dict[str, object]] = []
+        self._model_trace: list[dict[str, object]] = []
+        self._validation_retries: list[str] = []
 
     def run(self, alert: InitialAlert) -> AttackChainReport:
-        records = self.tools.execute_tool("get_log_by_id", {"log_id": alert.matched_log_id})
-        if not records:
+        self._tool_trace = []
+        self._model_trace = []
+        self._validation_retries = []
+        self.trace = {
+            "initial_alert": alert.model_dump(mode="json"),
+            "tool_calls": self._tool_trace,
+            "model_requests": self._model_trace,
+            "validation_retries": self._validation_retries,
+        }
+        arguments = {"log_id": alert.matched_log_id}
+        started = perf_counter()
+        records = self.tools.execute_tool("get_log_by_id", arguments)
+        self._record_tool(0, "get_log_by_id", arguments, len(records), started)
+        if not isinstance(records, list) or not records:
             raise ValueError(f"找不到初始告警引用的日志 ID：{alert.matched_log_id}")
         anchor = LogRecord.model_validate(records[0])
         if anchor.host != alert.host or parse_timestamp(anchor.timestamp) != parse_timestamp(alert.timestamp):
@@ -78,12 +99,69 @@ class APTHunterAgent:
         ]
         print("[线索] get_log_by_id -> 返回 1 条", flush=True)
         if self.client is not None:
-            return self._investigate(self.client, messages, evidence, seen_log_ids, seen_raw_log_ids)
+            report = self._investigate(self.client, messages, evidence, seen_log_ids, seen_raw_log_ids)
+        else:
+            report = self._run_with_configured_client(messages, evidence, seen_log_ids, seen_raw_log_ids)
+        self.trace["report"] = report.model_dump(mode="json")
+        return report
+
+    def _run_with_configured_client(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        evidence: dict[str, LogRecord],
+        seen_log_ids: set[str],
+        seen_raw_log_ids: set[str],
+    ) -> AttackChainReport:
         api_key = self.settings.api_key.get_secret_value()
         if not api_key or not self.settings.base_url:
             raise ValueError("请在 .env 配置 API_KEY 和 BASE_URL")
-        with OpenAI(api_key=api_key, base_url=self.settings.base_url, timeout=60.0) as client:
+        with OpenAI(
+            api_key=api_key, base_url=self.settings.base_url,
+            timeout=self.settings.request_timeout, max_retries=0,
+        ) as client:
             return self._investigate(client, messages, evidence, seen_log_ids, seen_raw_log_ids)
+
+    def _complete(
+        self, client: OpenAI, messages: list[ChatCompletionMessageParam],
+        phase: str, step: int, **kwargs: object,
+    ) -> ChatCompletion:
+        if self.settings.disable_thinking:
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        for attempt in range(MAX_REQUEST_RETRIES + 1):
+            started = perf_counter()
+            entry = {"phase": phase, "step": step, "attempt": attempt + 1}
+            try:
+                completion = client.chat.completions.create(
+                    model=self.settings.model_name, messages=messages, **kwargs
+                )
+            except APIError as exc:
+                status = exc.status_code if isinstance(exc, APIStatusError) else None
+                self._model_trace.append({
+                    **entry, "duration_ms": round((perf_counter() - started) * 1000, 3),
+                    "error_type": type(exc).__name__, "status": status,
+                })
+                transient = isinstance(exc, APIConnectionError) or (
+                    status is not None and (status in {408, 429} or status >= 500)
+                )
+                if not transient or attempt == MAX_REQUEST_RETRIES:
+                    raise
+                sleep(0.5 * 2 ** attempt)
+            else:
+                usage = getattr(completion, "usage", None)
+                self._model_trace.append({
+                    **entry, "duration_ms": round((perf_counter() - started) * 1000, 3),
+                    "usage": usage.model_dump(mode="json", exclude_none=True) if usage is not None else None,
+                })
+                return completion
+        raise AssertionError("request retry loop exhausted")
+
+    def _record_tool(
+        self, step: int, name: str, arguments: dict[str, object] | None, count: int, started: float,
+    ) -> None:
+        self._tool_trace.append({
+            "step": step, "tool": name, "arguments": arguments, "returned_count": count,
+            "duration_ms": round((perf_counter() - started) * 1000, 3),
+        })
 
     def _investigate(
         self,
@@ -94,9 +172,7 @@ class APTHunterAgent:
         seen_raw_log_ids: set[str],
     ) -> AttackChainReport:
         for step in range(1, self.settings.max_steps + 1):
-            completion = client.chat.completions.create(
-                model=self.settings.model_name, messages=messages, tools=TOOLS_SCHEMA
-            )
+            completion = self._complete(client, messages, "investigate", step, tools=TOOLS_SCHEMA)
             message = completion.choices[0].message
             calls = message.tool_calls or []
             messages.append(_assistant_turn(message))
@@ -121,16 +197,20 @@ class APTHunterAgent:
         self, name: str, raw_arguments: str, evidence: dict[str, LogRecord], step: int,
         seen_log_ids: set[str], seen_raw_log_ids: set[str],
     ) -> str:
+        started = perf_counter()
         try:
             arguments = json.loads(raw_arguments)
             if not isinstance(arguments, dict):
                 raise ValueError("tool arguments must be a JSON object")
             result = self.tools.execute_tool(name, arguments)
         except (ValueError, OverflowError) as exc:
+            self._record_tool(step, name, None, 0, started)
             print(f"[Step {step}] {name} -> 返回 0 条（参数错误）", flush=True)
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         if isinstance(result, dict):
+            self._record_tool(step, name, arguments, sum(map(len, result.values())), started)
             return json.dumps({"groups": result}, ensure_ascii=False)
+        self._record_tool(step, name, arguments, len(result), started)
         include_raw = name in RAW_LOG_TOOLS
         seen = seen_raw_log_ids if include_raw else seen_log_ids
         context = []
@@ -162,14 +242,26 @@ class APTHunterAgent:
         evidence: dict[str, LogRecord],
     ) -> AttackChainReport:
         messages.append({"role": "user", "content": FINAL_REPORT_PROMPT})
+        json_mode = True
         for attempt in range(2):
-            result = client.chat.completions.create(
-                model=self.settings.model_name, messages=messages
-            )
-            message = result.choices[0].message
-            content = message.content or ""
+            options = {"response_format": {"type": "json_object"}} if json_mode else {}
             try:
-                report = AttackChainReport.model_validate_json(content)
+                result = self._complete(client, messages, "finalize", attempt + 1, **options)
+            except APIStatusError as exc:
+                description = str(exc).lower()
+                format_error = getattr(exc, "param", None) == "response_format" or any(
+                    term in description for term in ("response_format", "json_object", "json mode")
+                )
+                if not json_mode or exc.status_code not in {400, 422} or not format_error:
+                    raise
+                json_mode = False
+                self._model_trace[-1]["fallback"] = "json_mode_unsupported"
+                result = self._complete(client, messages, "finalize", attempt + 1)
+            message = result.choices[0].message
+            content = (message.content or "").strip()
+            fenced = JSON_FENCE.fullmatch(content)
+            try:
+                report = AttackChainReport.model_validate_json(fenced[1] if fenced else content)
                 self._verify_report(report, evidence)
             except ValidationError as exc:
                 problem = str(exc.errors(include_input=False, include_url=False, include_context=False))
@@ -178,6 +270,7 @@ class APTHunterAgent:
             else:
                 return report
             if attempt == 0:
+                self._validation_retries.append(problem)
                 messages.append(_assistant_turn(message))
                 messages.append(
                     {"role": "user", "content": f"报告校验失败，请修正后仅返回 JSON。错误：{problem}"}
@@ -186,11 +279,13 @@ class APTHunterAgent:
 
     @staticmethod
     def _verify_report(report: AttackChainReport, evidence: dict[str, LogRecord]) -> None:
-        previous: datetime | None = None
+        latest_by_host: dict[str, datetime] = {}
         for index, node in enumerate(report.timeline, start=1):
             if node.step_index != index:
                 raise ValueError("时间线 step_index 必须从 1 连续递增")
             ids = set(node.supporting_log_ids)
+            if len(ids) != len(node.supporting_log_ids):
+                raise ValueError(f"step {index} contains duplicate supporting_log_ids")
             if ids - evidence.keys():
                 raise ValueError(f"第 {index} 个节点引用了工具未返回的 log_id")
             timestamp = parse_timestamp(node.timestamp)
@@ -200,8 +295,13 @@ class APTHunterAgent:
                 for log_id in ids
             ):
                 raise ValueError(f"第 {index} 个节点的主机和时间无法对应到同一条引用日志")
-            if previous is not None and timestamp < previous:
-                raise ValueError("时间线必须按时间升序排列")
-            previous = timestamp
+            # Clocks on different hosts need not agree. Bound inversions against
+            # each host's latest timestamp, even when hosts alternate in the chain.
+            latest = latest_by_host.get(node.host, timestamp)
+            if latest - timestamp > SAME_HOST_SKEW:
+                raise ValueError(f"step {index} exceeds the 5-second same-host clock skew allowance")
+            latest_by_host[node.host] = max(latest, timestamp)
+        if len(set(report.affected_hosts)) != len(report.affected_hosts):
+            raise ValueError("affected_hosts contains duplicates")
         if set(report.affected_hosts) - {node.host for node in report.timeline}:
             raise ValueError("affected_hosts 含有时间线未引用的主机")

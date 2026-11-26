@@ -24,3 +24,34 @@ def settings(directory, **overrides):
         base_url="", api_key=SecretStr(""), model_name="offline",
         log_path=Path(directory), sigma_rules_path=Path(directory), max_steps=5, **overrides,
     )
+
+
+def node(row, index=1, **overrides):
+    return {
+        "step_index": index, "stage": row.get("process_name", "observed"),
+        "timestamp": row["timestamp"], "host": row["host"],
+        "description": "Observed in the cited record.", "supporting_log_ids": [row["log_id"]],
+        "confidence": "high", **overrides,
+    }
+
+
+def report_data(timeline):
+    return {
+        "incident_summary": "Observed activity", "timeline": timeline,
+        "affected_hosts": list(dict.fromkeys(entry["host"] for entry in timeline)),
+        "unverified_hypotheses": [],
+    }
+
+
+def completion(content=None, *, tool_calls=None):
+    from types import SimpleNamespace
+
+    from openai.types import CompletionUsage
+    from openai.types.chat import ChatCompletionMessage
+
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=ChatCompletionMessage(
+            role="assistant", content=content, tool_calls=tool_calls,
+        ))],
+        usage=CompletionUsage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+    )
