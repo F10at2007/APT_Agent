@@ -1,0 +1,36 @@
+"""Project-relative defaults and environment configuration."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_QUERY_LIMIT = 50
+DEFAULT_MAX_STEPS = 10
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    base_url: str
+    api_key: SecretStr
+    model_name: str
+    log_path: Path
+    sigma_rules_path: Path
+    max_steps: int = Field(ge=1)
+
+    @classmethod
+    def load(cls, env_file: Path = PROJECT_ROOT / ".env") -> Settings:
+        load_dotenv(env_file)
+        return cls(
+            base_url=os.getenv("BASE_URL", "https://api.openai.com/v1").strip(),
+            api_key=SecretStr(os.getenv("API_KEY", "").strip()),
+            model_name=os.getenv("MODEL_NAME", "").strip(),
+            log_path=PROJECT_ROOT / os.getenv("LOG_PATH", "data/logs"),
+            sigma_rules_path=PROJECT_ROOT / os.getenv("SIGMA_RULES_PATH", "data/sigma_rules"),
+            max_steps=int(os.getenv("MAX_STEPS", str(DEFAULT_MAX_STEPS))),
+        )

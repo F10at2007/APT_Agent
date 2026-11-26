@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+data/logs/*.jsonl
+report.md
+.codegraph/
+.projectmem/

@@ -1,0 +1,78 @@
+"""Typed input and output contracts shared by the investigation modules."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+TIMESTAMP_PATTERN = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?"
+)
+
+
+def parse_timestamp(value: str) -> datetime:
+    """Parse an ISO 8601 datetime, interpreting a missing offset as UTC."""
+    if not re.fullmatch(TIMESTAMP_PATTERN, value):
+        raise ValueError("timestamp must be an ISO 8601 datetime")
+    parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_timestamp(value: str) -> str:
+    parse_timestamp(value)
+    return value
+
+
+Timestamp = Annotated[str, AfterValidator(_validate_timestamp)]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class LogRecord(StrictModel):
+    log_id: NonEmptyStr
+    timestamp: Timestamp
+    host: NonEmptyStr
+    event_id: str | None = None
+    user: str | None = None
+    process_name: str | None = None
+    parent_process: str | None = None
+    command_line: str | None = None
+    src_ip: str | None = None
+    dst_ip: str | None = None
+    raw_msg: str
+
+
+class InitialAlert(StrictModel):
+    rule_name: NonEmptyStr
+    severity: NonEmptyStr
+    matched_log_id: NonEmptyStr
+    host: NonEmptyStr
+    timestamp: Timestamp
+    summary: NonEmptyStr
+
+
+class EvidenceNode(StrictModel):
+    step_index: int = Field(ge=1)
+    stage: NonEmptyStr
+    mitre_technique: NonEmptyStr | None = None
+    timestamp: Timestamp
+    host: NonEmptyStr
+    description: NonEmptyStr
+    supporting_log_ids: list[NonEmptyStr] = Field(min_length=1)
+    confidence: Literal["high", "medium", "low"]
+
+
+class AttackChainReport(StrictModel):
+    incident_summary: NonEmptyStr
+    affected_hosts: list[NonEmptyStr]
+    timeline: list[EvidenceNode]
+    unverified_hypotheses: list[NonEmptyStr]
