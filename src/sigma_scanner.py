@@ -3,41 +3,190 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections import deque
 from pathlib import Path
 
 import yaml
 
-from .log_engine import LOG_FIELDS, LogEngine, SQLValue
+from .config import DEFAULT_SIGMA_ALERT_LIMIT
+from .log_engine import LOG_FIELDS, LogEngine, LogPredicate
 from .schema import InitialAlert, LogRecord
 
 LOGGER = logging.getLogger(__name__)
 
 
+FIELD_MAP = {
+    "eventid": '"event_id"',
+    "image": """coalesce(image, json_extract_string(TRY_CAST(raw_msg AS JSON), '$.Image'),
+                         json_extract_string(TRY_CAST(raw_msg AS JSON), '$.SourceImage'), process_name)""",
+    "parentimage": """coalesce(parent_image, json_extract_string(TRY_CAST(raw_msg AS JSON), '$.ParentImage'),
+                               parent_process)""",
+    "commandline": '"command_line"',
+    "user": '"user"',
+    "sourceip": '"src_ip"',
+    "destinationip": '"dst_ip"',
+    "sourceport": '"src_port"',
+    "destinationport": '"dst_port"',
+    "pipename": '"pipe_name"',
+    "queryname": '"query_name"',
+    "processguid": '"process_guid"',
+    "parentprocessguid": '"parent_process_guid"',
+    "processid": '"pid"',
+    "parentprocessid": '"parent_pid"',
+    "targetimage": '"target_image"',
+    "targetfilename": '"target_filename"',
+    "computer": '"host"',
+    "channel": '"channel"',
+    "sharename": '"share_name"',
+    "relativetargetname": '"relative_target_name"',
+    "servicename": '"service_name"',
+}
+MATCH_MODIFIERS = {"contains": ("%", "%"), "startswith": ("", "%"), "endswith": ("%", "")}
+CONDITION_TOKEN = re.compile(r"[\w.-]+\*?|[()]|\S")
+
+
+def _join(operator: str, predicates: list[LogPredicate]) -> LogPredicate:
+    if len(predicates) == 1:
+        return predicates[0]
+    return LogPredicate(
+        "(" + f" {operator} ".join(item.clause for item in predicates) + ")",
+        [param for item in predicates for param in item.params],
+    )
+
+
+def _like_pattern(value: str) -> str:
+    def escape(match: re.Match[str]) -> str:
+        token = match[0]
+        if len(token) == 2:
+            return token[1]
+        return {"*": "%", "?": "_", "%": "!%", "_": "!_", "!": "!!"}[token]
+
+    return re.sub(r"\\[\\*?]|[*?%_!]", escape, value)
+
+
+def _field_match(field: str, value: object, modifier: str | None) -> LogPredicate:
+    if value is None and modifier is None:
+        return LogPredicate(f"{field} IS NULL", [])
+    if type(value) not in (str, int) or (modifier and not isinstance(value, str)):
+        raise ValueError("expected string, integer or unmodified null")
+    prefix, suffix = MATCH_MODIFIERS.get(modifier, ("", ""))
+    pattern = prefix + _like_pattern(str(value)) + suffix
+    # SQL NULL evaluates as a failed match, including inside a negated filter.
+    return LogPredicate(f"coalesce({field} ILIKE ? ESCAPE '!', false)", [pattern])
+
+
+def _compile_selection(selection: object) -> LogPredicate:
+    if isinstance(selection, list) and selection:
+        if all(isinstance(value, str) for value in selection):
+            return _join("OR", [_field_match("raw_msg", value, "contains") for value in selection])
+        if all(isinstance(value, dict) for value in selection):
+            return _join("OR", [_compile_selection(value) for value in selection])
+    if not isinstance(selection, dict) or not selection:
+        raise ValueError("expected a non-empty selection mapping or list")
+    fields = []
+    for label, value in selection.items():
+        if not isinstance(label, str):
+            raise ValueError("expected a string field name")
+        field, *modifiers = label.split("|")
+        expression = FIELD_MAP.get(field.lower())
+        if expression is None and field in LOG_FIELDS:
+            expression = f'"{field}"'
+        if expression is None or set(modifiers) - (MATCH_MODIFIERS.keys() | {"all"}):
+            raise ValueError(f"unsupported field or modifier: {label!r}")
+        match_modes = [item for item in modifiers if item in MATCH_MODIFIERS]
+        if len(match_modes) > 1 or len(set(modifiers)) != len(modifiers):
+            raise ValueError(f"conflicting modifiers: {label!r}")
+        values = value if isinstance(value, list) else [value]
+        if not values or ("all" in modifiers and not isinstance(value, list)):
+            raise ValueError(f"expected a non-empty list for {label!r}")
+        mode = match_modes[0] if match_modes else None
+        fields.append(_join("AND" if "all" in modifiers else "OR", [
+            _field_match(expression, item, mode) for item in values
+        ]))
+    return _join("AND", fields)
+
+
+class _Condition:
+    def __init__(self, condition: str, selections: dict[str, LogPredicate]) -> None:
+        self.tokens = deque(CONDITION_TOKEN.findall(condition))
+        if len(self.tokens) > 256:
+            raise ValueError("condition has too many tokens")
+        self.selections = selections
+
+    def _take(self, token: str) -> bool:
+        if self.tokens and self.tokens[0].lower() == token:
+            self.tokens.popleft()
+            return True
+        return False
+
+    def compile(self) -> LogPredicate:
+        result = self._or()
+        if self.tokens:
+            raise ValueError(f"unexpected condition token: {self.tokens[0]!r}")
+        return result
+
+    def _or(self) -> LogPredicate:
+        terms = [self._and()]
+        while self._take("or"):
+            terms.append(self._and())
+        return _join("OR", terms)
+
+    def _and(self) -> LogPredicate:
+        terms = [self._term()]
+        while self._take("and"):
+            terms.append(self._term())
+        return _join("AND", terms)
+
+    def _term(self) -> LogPredicate:
+        if self._take("not"):
+            term = self._term()
+            return LogPredicate(f"(NOT {term.clause})", term.params)
+        if self._take("("):
+            term = self._or()
+            if not self._take(")"):
+                raise ValueError("missing closing parenthesis in condition")
+            return term
+        if not self.tokens:
+            raise ValueError("expected a selection in condition")
+        token = self.tokens.popleft()
+        if token.lower() in {"1", "all"} and self._take("of"):
+            pattern = self.tokens.popleft() if self.tokens else ""
+            matches = [
+                value for name, value in self.selections.items()
+                if pattern.lower() == "them"
+                or (pattern.endswith("*") and name.startswith(pattern[:-1]))
+                or name == pattern
+            ]
+            if not matches:
+                raise ValueError(f"condition pattern has no selections: {pattern!r}")
+            return _join("AND" if token.lower() == "all" else "OR", matches)
+        if token not in self.selections:
+            raise ValueError(f"unknown selection: {token!r}")
+        return self.selections[token]
+
+
 class SigmaScanner:
-    def __init__(self, rules_path: str | Path) -> None:
+    def __init__(self, rules_path: str | Path, *, alert_limit: int = DEFAULT_SIGMA_ALERT_LIMIT) -> None:
+        if alert_limit < 1:
+            raise ValueError("Sigma alert limit must be positive")
         self.rules_path = Path(rules_path)
+        self.alert_limit = alert_limit
 
     @staticmethod
-    def _selection(detection: object) -> dict[str, SQLValue]:
-        # pySigma extension point: replace this compiler for full conditions,
-        # field mapping, lists, wildcards and modifiers.
-        if not isinstance(detection, dict) or set(detection) - {"selection", "condition"}:
-            raise ValueError("only detection.selection is supported")
+    def _selection(detection: object) -> LogPredicate:
+        if not isinstance(detection, dict):
+            raise ValueError("expected a detection mapping")
         condition = detection.get("condition", "selection")
-        selection = detection.get("selection")
-        if not isinstance(selection, dict) or not selection or condition != "selection":
-            raise ValueError("expected a selection mapping and condition: selection")
-
-        compiled: dict[str, SQLValue] = {}
-        for field, value in selection.items():
-            if field not in LOG_FIELDS:
-                raise ValueError(f"unsupported field or modifier: {field!r}")
-            if type(value) not in (str, int) and value is not None:
-                raise ValueError(f"unsupported value for {field!r}")
-            if isinstance(value, str) and ("*" in value or "?" in value):
-                raise ValueError(f"wildcards are unsupported for {field!r}")
-            compiled[field] = value
-        return compiled
+        if not isinstance(condition, str) or not condition.strip():
+            raise ValueError("expected a condition string")
+        if any(not isinstance(name, str) for name in detection):
+            raise ValueError("selection names must be strings")
+        selections = {
+            name: _compile_selection(selection)
+            for name, selection in detection.items() if name != "condition"
+        }
+        return _Condition(condition, selections).compile()
 
     def scan(self, log_engine: LogEngine) -> list[InitialAlert]:
         if not self.rules_path.is_dir():
@@ -61,7 +210,7 @@ class SigmaScanner:
             except (OSError, ValueError, yaml.YAMLError) as exc:
                 LOGGER.warning("跳过 Sigma 规则 %s：%s", path.name, exc)
                 continue
-            for result in log_engine.match_selection(selection):
+            for result in log_engine.match_selection(selection, self.alert_limit, rule_name=name):
                 record = LogRecord.model_validate(result)
                 alerts.append(
                     InitialAlert(

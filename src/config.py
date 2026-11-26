@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_LIMIT = 50
+DEFAULT_SIGMA_ALERT_LIMIT = 1000
 DEFAULT_MAX_STEPS = 10
 
 
@@ -24,6 +25,7 @@ class Settings(BaseModel):
     log_path: Path
     sigma_rules_path: Path
     max_steps: int = Field(ge=1)
+    sigma_alert_limit: int = Field(default=DEFAULT_SIGMA_ALERT_LIMIT, ge=1)
 
     @classmethod
     def load(cls, env_file: Path | None = PROJECT_ROOT / ".env") -> Settings:
@@ -38,4 +40,5 @@ class Settings(BaseModel):
             log_path=PROJECT_ROOT / os.getenv("LOG_PATH", "data/logs"),
             sigma_rules_path=PROJECT_ROOT / os.getenv("SIGMA_RULES_PATH", "data/sigma_rules"),
             max_steps=int(os.getenv("MAX_STEPS", str(DEFAULT_MAX_STEPS))),
+            sigma_alert_limit=int(os.getenv("SIGMA_ALERT_LIMIT", str(DEFAULT_SIGMA_ALERT_LIMIT))),
         )

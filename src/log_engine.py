@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -10,7 +11,7 @@ from types import TracebackType
 
 import duckdb
 
-from .config import DEFAULT_QUERY_LIMIT
+from .config import DEFAULT_QUERY_LIMIT, DEFAULT_SIGMA_ALERT_LIMIT
 from .schema import TIMESTAMP_PATTERN, LogRecord, parse_timestamp
 
 LOG_FIELDS = tuple(LogRecord.model_fields)
@@ -31,6 +32,13 @@ EVENT_TIME = r"""TRY_CAST(
             THEN '' ELSE '+00:00' END
     AS TIMESTAMPTZ
 )"""
+
+
+@dataclass
+class LogPredicate:
+    """A trusted SQL clause and its bound values, produced internally."""
+    clause: str
+    params: list[QueryParam]
 
 
 class LogEngine:
@@ -277,16 +285,27 @@ class LogEngine:
         return [by_id[log_id] for log_id in unique_ids if log_id in by_id]
 
     def match_selection(
-        self, selection: dict[str, SQLValue], limit: int = DEFAULT_QUERY_LIMIT
+        self, selection: dict[str, SQLValue] | LogPredicate,
+        limit: int = DEFAULT_SIGMA_ALERT_LIMIT, *, rule_name: str = "selection",
     ) -> list[LogRow]:
-        if not selection or any(field not in LOG_FIELDS for field in selection):
-            raise ValueError("selection must contain known log fields")
-        conditions: list[str] = []
-        params: list[SQLValue] = []
-        for field, value in selection.items():
-            if value is None:
-                conditions.append(f'"{field}" IS NULL')
-            else:
-                conditions.append(f'"{field}" = ?')
-                params.append(str(value))
-        return self._query(" AND ".join(conditions), params, limit)
+        if limit < 1:
+            raise ValueError("Sigma alert limit must be positive")
+        if isinstance(selection, LogPredicate):
+            predicate = selection
+        else:
+            if not selection or any(field not in LOG_FIELDS for field in selection):
+                raise ValueError("selection must contain known log fields")
+            conditions: list[str] = []
+            params: list[QueryParam] = []
+            for field, value in selection.items():
+                if value is None:
+                    conditions.append(f'"{field}" IS NULL')
+                else:
+                    conditions.append(f'"{field}" = ?')
+                    params.append(str(value))
+            predicate = LogPredicate(" AND ".join(conditions), params)
+        rows = self._query(predicate.clause, predicate.params, limit + 1)
+        if len(rows) > limit:
+            LOGGER.warning("Sigma rule %s exceeded its alert limit (%d); returning the first %d matches",
+                           rule_name, limit, limit)
+        return rows[:limit]

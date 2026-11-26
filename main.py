@@ -114,7 +114,9 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("手动告警需要有一条可按 matched_log_id 查到的原始日志")
                 return 0
             if alert is None:
-                alerts = SigmaScanner(args.rules_path or settings.sigma_rules_path).scan(engine)
+                alerts = SigmaScanner(
+                    args.rules_path or settings.sigma_rules_path, alert_limit=settings.sigma_alert_limit,
+                ).scan(engine)
                 if not alerts:
                     print("没有匹配的 Sigma 告警。可用 --alert 指定手动告警。")
                     return 0
