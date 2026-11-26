@@ -14,7 +14,7 @@ from .config import DEFAULT_QUERY_LIMIT, Settings
 from .log_engine import LogEngine, LogRow
 from .prompts import FINAL_REPORT_PROMPT, SYSTEM_PROMPT
 from .schema import AttackChainReport, InitialAlert, LogRecord, parse_timestamp
-from .tools import TOOLS_SCHEMA, LogTools
+from .tools import RAW_LOG_TOOLS, TOOLS_SCHEMA, LogTools
 
 TOOL_TEXT_LIMIT = 2000
 
@@ -29,17 +29,17 @@ def _assistant_turn(message: ChatCompletionMessage) -> ChatCompletionMessagePara
     return cast(ChatCompletionMessageParam, turn)
 
 
-def _tool_context(rows: list[LogRow]) -> list[LogRow]:
-    """Bound long text fields while preserving reference fields verbatim."""
-    return [
-        {
-            key: value[:TOOL_TEXT_LIMIT] + "…"
-            if key not in {"log_id", "host", "timestamp"} and value and len(value) > TOOL_TEXT_LIMIT
-            else value
-            for key, value in row.items()
-        }
-        for row in rows
-    ]
+def _tool_context(row: LogRow, *, include_raw: bool = False) -> dict[str, str | bool]:
+    context: dict[str, str | bool] = {}
+    for key, value in row.items():
+        if value is None or (key == "raw_msg" and not include_raw):
+            continue
+        if key not in {"log_id", "host", "timestamp"} and len(value) > TOOL_TEXT_LIMIT:
+            value = value[:TOOL_TEXT_LIMIT - 1] + "\u2026"
+        context[key] = value
+    if not include_raw:
+        context["has_raw_msg"] = bool(row["raw_msg"])
+    return context
 
 
 class APTHunterAgent:
@@ -61,6 +61,8 @@ class APTHunterAgent:
             raise ValueError("初始告警的主机或时间与原始日志不一致")
 
         evidence = {anchor.log_id: anchor}
+        seen_log_ids = {anchor.log_id}
+        seen_raw_log_ids = {anchor.log_id}
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -68,7 +70,7 @@ class APTHunterAgent:
                 "content": json.dumps(
                     {
                         "initial_alert": alert.model_dump(),
-                        "get_log_by_id_result": _tool_context(records),
+                        "get_log_by_id_result": [_tool_context(records[0], include_raw=True)],
                     },
                     ensure_ascii=False,
                 ),
@@ -76,18 +78,20 @@ class APTHunterAgent:
         ]
         print("[线索] get_log_by_id -> 返回 1 条", flush=True)
         if self.client is not None:
-            return self._investigate(self.client, messages, evidence)
+            return self._investigate(self.client, messages, evidence, seen_log_ids, seen_raw_log_ids)
         api_key = self.settings.api_key.get_secret_value()
         if not api_key or not self.settings.base_url:
             raise ValueError("请在 .env 配置 API_KEY 和 BASE_URL")
         with OpenAI(api_key=api_key, base_url=self.settings.base_url, timeout=60.0) as client:
-            return self._investigate(client, messages, evidence)
+            return self._investigate(client, messages, evidence, seen_log_ids, seen_raw_log_ids)
 
     def _investigate(
         self,
         client: OpenAI,
         messages: list[ChatCompletionMessageParam],
         evidence: dict[str, LogRecord],
+        seen_log_ids: set[str],
+        seen_raw_log_ids: set[str],
     ) -> AttackChainReport:
         for step in range(1, self.settings.max_steps + 1):
             completion = client.chat.completions.create(
@@ -103,7 +107,9 @@ class APTHunterAgent:
                 raise ValueError("模型返回了不支持的工具调用类型")
             for call in calls:
                 name = call.function.name
-                result = self._execute_call(name, call.function.arguments, evidence, step)
+                result = self._execute_call(
+                    name, call.function.arguments, evidence, step, seen_log_ids, seen_raw_log_ids
+                )
                 messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": result}
                 )
@@ -112,22 +118,40 @@ class APTHunterAgent:
         return self._finalize(client, messages, evidence)
 
     def _execute_call(
-        self, name: str, raw_arguments: str, evidence: dict[str, LogRecord], step: int
+        self, name: str, raw_arguments: str, evidence: dict[str, LogRecord], step: int,
+        seen_log_ids: set[str], seen_raw_log_ids: set[str],
     ) -> str:
         try:
             arguments = json.loads(raw_arguments)
             if not isinstance(arguments, dict):
                 raise ValueError("tool arguments must be a JSON object")
-            rows = self.tools.execute_tool(name, arguments)
+            result = self.tools.execute_tool(name, arguments)
         except (ValueError, OverflowError) as exc:
             print(f"[Step {step}] {name} -> 返回 0 条（参数错误）", flush=True)
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        for row in rows:
+        if isinstance(result, dict):
+            return json.dumps({"groups": result}, ensure_ascii=False)
+        include_raw = name in RAW_LOG_TOOLS
+        seen = seen_raw_log_ids if include_raw else seen_log_ids
+        context = []
+        duplicates = []
+        for row in result:
             record = LogRecord.model_validate(row)
             evidence[record.log_id] = record
-        print(f"[Step {step}] {name} -> 返回 {len(rows)} 条", flush=True)
+            if record.log_id in seen:
+                duplicates.append(record.log_id)
+                continue
+            context.append(_tool_context(row, include_raw=include_raw))
+            seen.add(record.log_id)
+            seen_log_ids.add(record.log_id)
+        print(f"[Step {step}] {name} -> \u8fd4\u56de {len(result)} \u6761", flush=True)
+        page_size = arguments.get("limit") or min(DEFAULT_QUERY_LIMIT, self.tools.log_engine.max_query_limit)
         return json.dumps(
-            {"records": _tool_context(rows), "limit_reached": len(rows) == DEFAULT_QUERY_LIMIT},
+            {
+                "records": context,
+                "previously_returned_log_ids": duplicates,
+                "limit_reached": not include_raw and len(result) == page_size,
+            },
             ensure_ascii=False,
         )
 

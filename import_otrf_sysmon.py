@@ -32,6 +32,10 @@ def _utc_timestamp(value: object) -> str:
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
 
 
+def _optional_text(value: object) -> str | None:
+    return str(value) if value is not None and value != "" else None
+
+
 def _convert(source: TextIO, member: str, output: TextIO) -> int:
     count = 0
     for line_number, line in enumerate(source, start=1):
@@ -48,7 +52,9 @@ def _convert(source: TextIO, member: str, output: TextIO) -> int:
                 continue
             stamp = entry.get("UtcTime") or entry.get("@timestamp")
             event_id = entry.get("EventID")
-            image, parent = entry.get("Image"), entry.get("ParentImage")
+            access = str(event_id) == "10"
+            image = entry.get("SourceImage") if access else entry.get("Image")
+            parent = entry.get("ParentImage")
             record = LogRecord(
                 log_id=log_id,
                 timestamp=_utc_timestamp(stamp),
@@ -60,6 +66,17 @@ def _convert(source: TextIO, member: str, output: TextIO) -> int:
                 command_line=entry.get("CommandLine"),
                 src_ip=entry.get("SourceIp"),
                 dst_ip=entry.get("DestinationIp"),
+                channel=_optional_text(entry.get("Channel")),
+                process_guid=_optional_text(entry.get("SourceProcessGUID" if access else "ProcessGuid")),
+                parent_process_guid=_optional_text(entry.get("ParentProcessGuid")),
+                pid=_optional_text(entry.get("SourceProcessId" if access else "ProcessId")),
+                parent_pid=_optional_text(entry.get("ParentProcessId")),
+                target_image=_optional_text(entry.get("TargetImage")),
+                src_port=_optional_text(entry.get("SourcePort")),
+                dst_port=_optional_text(entry.get("DestinationPort")),
+                pipe_name=_optional_text(entry.get("PipeName")),
+                query_name=_optional_text(entry.get("QueryName")),
+                target_filename=_optional_text(entry.get("TargetFilename")),
                 raw_msg=line.rstrip("\r\n"),
             )
         except (TypeError, ValueError, OverflowError) as exc:

@@ -48,6 +48,17 @@ class LogRecord(StrictModel):
     command_line: str | None = None
     src_ip: str | None = None
     dst_ip: str | None = None
+    channel: str | None = None
+    process_guid: str | None = None
+    parent_process_guid: str | None = None
+    pid: str | None = None
+    parent_pid: str | None = None
+    target_image: str | None = None
+    src_port: str | None = None
+    dst_port: str | None = None
+    pipe_name: str | None = None
+    query_name: str | None = None
+    target_filename: str | None = None
     raw_msg: str
 
 
