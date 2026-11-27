@@ -1,0 +1,53 @@
+[
+  {
+    "id": "covenant_sc_query",
+    "log_path": "data/logs/otrf_covenant_sc_query_dcerpc_smb_svcctl_sysmon.jsonl",
+    "report_path": "report_v4.json",
+    "rule_name": "OTRF Sysmon Service Control Process",
+    "anchor_log_id": "otrf:covenant_sc_query_dcerpc_smb_svcctl_2020-08-05034820.json:126",
+    "expected_hosts": ["WORKSTATION5.theshire.local", "MORDORDC.theshire.local"],
+    "expected_entities": ["sc.exe", "svcctl"],
+    "expected_channels": ["Microsoft-Windows-Sysmon/Operational", "Security"],
+    "expected_events": [
+      {"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": "1"},
+      {"channel": "Security", "event_id": "4688"},
+      {"channel": "Security", "event_id": "5145"}
+    ],
+    "mitre_candidates": ["T1007", "T1021.002", "T1059.003"],
+    "max_validation_retries": 0
+  },
+  {
+    "id": "empire_mimikatz_logonpasswords",
+    "log_path": "data/logs/otrf_empire_mimikatz_logonpasswords.jsonl",
+    "report_path": "report_empire_mimikatz_logonpasswords.json",
+    "rule_name": "OTRF Sysmon PowerShell Access to LSASS",
+    "anchor_log_id": "otrf:empire_mimikatz_logonpasswords_2020-08-07103224.json:2451",
+    "expected_hosts": ["WORKSTATION5.theshire.local"],
+    "expected_entities": ["powershell.exe", "lsass.exe"],
+    "expected_channels": ["Microsoft-Windows-Sysmon/Operational", "Security"],
+    "expected_events": [
+      {"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": "10"},
+      {"channel": "Security", "event_id": "4688"}
+    ],
+    "mitre_candidates": ["T1003", "T1003.001", "T1033", "T1059.001"],
+    "max_validation_retries": 1
+  },
+  {
+    "id": "apt29_day1",
+    "log_path": "data/logs/otrf_apt29_day1.jsonl",
+    "report_path": "report_apt29_day1.json",
+    "rule_name": "OTRF PowerShell Remote Script Block",
+    "anchor_log_id": "otrf:apt29_evals_day1_manual_2020-05-01225525.json:90494",
+    "expected_hosts": ["SCRANTON.dmevals.local", "NASHUA.dmevals.local"],
+    "expected_entities": ["Invoke-Command", "wsmprovhost.exe", "PSEXESVC"],
+    "expected_channels": ["Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-Sysmon/Operational", "Security", "System"],
+    "expected_events": [
+      {"channel": "Microsoft-Windows-PowerShell/Operational", "event_id": "4104"},
+      {"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": "1"},
+      {"channel": "Security", "event_id": "4624"},
+      {"channel": "System", "event_id": "7045"}
+    ],
+    "mitre_candidates": ["T1021.002", "T1021.006", "T1047", "T1059.001", "T1543.003", "T1569.002"],
+    "max_validation_retries": 1
+  }
+]

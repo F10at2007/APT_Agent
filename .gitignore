@@ -8,5 +8,6 @@ data/logs/*.jsonl
 report*.md
 report*.json
 report*.trace.json
+eval/results/
 .codegraph/
 .projectmem/
