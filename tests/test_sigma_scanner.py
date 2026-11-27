@@ -25,6 +25,9 @@ class SigmaScannerTests(unittest.TestCase):
                   "image": r"C:\Windows\PowerShell.exe", "target_image": r"C:\Windows\LSASS.EXE"}
         script = {"event_id": "4104", "channel": "Microsoft-Windows-PowerShell/Operational",
                   "command_line": "Invoke-Command -ComputerName example.invalid"}
+        sdclt = {"event_id": "1", "channel": sysmon["channel"], "image": r"C:\Windows\SDCLT.exe",
+                 "parent_image": r"C:\Windows\cmd.exe"}
+        service = {"event_id": "7045", "channel": "System", "service_name": "PSEXESVC"}
         rows = [
             record("process-access", **sysmon),
             record("other-target", **(sysmon | {"target_image": r"C:\Windows\Notepad.exe"})),
@@ -32,6 +35,11 @@ class SigmaScannerTests(unittest.TestCase):
             record("local-script", **(script | {"command_line": "Invoke-Command"})),
             record("wrong-channel", **(script | {"channel": "Security"})),
             record("original", event_id="1", process_name="sc.exe"),
+            record("sdclt", **sdclt),
+            record("sdclt-other-parent", **(sdclt | {"parent_image": r"C:\Windows\explorer.exe"})),
+            record("psexec", **service),
+            record("other-service", **(service | {"service_name": "Other"})),
+            record("service-event-in-security", **(service | {"channel": "Security"})),
         ]
         rules = Path(__file__).resolve().parents[1] / "data" / "sigma_rules"
         with LogEngine(write_logs(self.directory, rows)) as engine:
@@ -40,6 +48,8 @@ class SigmaScannerTests(unittest.TestCase):
             "process-access": "OTRF Sysmon PowerShell Access to LSASS",
             "remote-script": "OTRF PowerShell Remote Script Block",
             "original": "OTRF Sysmon Service Control Process",
+            "sdclt": "OTRF Sysmon SDCLT From Command Prompt",
+            "psexec": "OTRF System PsExec Service Installation",
         })
 
     def test_standard_fields_bool_lists_and_modifiers(self):

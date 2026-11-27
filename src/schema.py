@@ -100,3 +100,27 @@ class AttackChainReport(StrictModel):
     affected_hosts: list[NonEmptyStr]
     timeline: list[EvidenceNode]
     unverified_hypotheses: list[NonEmptyStr]
+
+
+class FoldedAlert(StrictModel):
+    alert: InitialAlert
+    duplicate_count: int = Field(ge=0)
+    folded_log_ids: list[NonEmptyStr] = Field(min_length=1)
+
+
+class IncidentReport(StrictModel):
+    incident_id: int = Field(ge=1)
+    report: AttackChainReport
+    trigger_alerts: list[FoldedAlert] = Field(min_length=1)
+    absorbed_alerts: list[FoldedAlert]
+
+
+class MultiIncidentReport(StrictModel):
+    total_raw_alerts: int = Field(ge=0)
+    folded_alert_count: int = Field(ge=0)
+    cluster_count: int = Field(ge=0)
+    investigated_count: int = Field(ge=0)
+    skipped_covered_count: int = Field(ge=0)
+    merged_count: int = Field(ge=0)
+    truncated_cluster_count: int = Field(ge=0)
+    incidents: list[IncidentReport]

@@ -1,4 +1,4 @@
-"""CLI entry point for investigating one local alert and exporting Markdown."""
+"""CLI entry point for investigating local alerts and exporting Markdown."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ from openai import APIError, APIStatusError
 from src.agent import APTHunterAgent, IncompleteStreamError
 from src.config import Settings
 from src.log_engine import LogEngine
-from src.schema import AttackChainReport, InitialAlert
+from src.orchestrator import investigate_alerts
+from src.schema import AttackChainReport, InitialAlert, MultiIncidentReport
 from src.sigma_scanner import SigmaScanner
 
 
@@ -46,20 +47,18 @@ def _log_reference(value: str) -> str:
     return f"{delimiter} {value} {delimiter}"
 
 
-def render_report(report: AttackChainReport) -> str:
+def _report_lines(report: AttackChainReport, heading: str) -> list[str]:
     hosts = ", ".join(_text(host) for host in report.affected_hosts) or "暂无"
     lines = [
-        "# APT 日志溯源报告",
-        "",
-        "## 事件摘要",
+        f"{heading} 事件摘要",
         "",
         _text(report.incident_summary),
         "",
-        "## 受影响主机",
+        f"{heading} 受影响主机",
         "",
         hosts,
         "",
-        "## 证据时间线",
+        f"{heading} 证据时间线",
         "",
     ]
     if not report.timeline:
@@ -68,7 +67,7 @@ def render_report(report: AttackChainReport) -> str:
         log_ids = ", ".join(_log_reference(log_id) for log_id in node.supporting_log_ids)
         lines.extend(
             [
-                f"### {node.step_index}. {_text(node.stage)}",
+                f"{heading}# {node.step_index}. {_text(node.stage)}",
                 "",
                 f"- 时间 · {_text(node.timestamp)}",
                 f"- 主机 · {_text(node.host)}",
@@ -81,19 +80,65 @@ def render_report(report: AttackChainReport) -> str:
                 "",
             ]
         )
-    lines.extend(["## 未验证假设", ""])
+    lines.extend([f"{heading} 未验证假设", ""])
     if report.unverified_hypotheses:
         lines.extend(f"- {_text(item)}" for item in report.unverified_hypotheses)
     else:
         lines.append("暂无。")
+    return lines
+
+
+def render_report(report: AttackChainReport) -> str:
+    return "\n".join(["# APT 日志溯源报告", "", *_report_lines(report, "##")]) + "\n"
+
+
+def render_multi_report(batch: MultiIncidentReport) -> str:
+    lines = [
+        "# APT 多告警溯源报告", "",
+        "## 总览", "",
+        f"- 原始告警 · {batch.total_raw_alerts}，折叠后 · {batch.folded_alert_count}，候选簇 · {batch.cluster_count}",
+        f"- 已调查 · {batch.investigated_count}，已覆盖跳过 · {batch.skipped_covered_count}，"
+        f"已合并 · {batch.merged_count}，最终 Incident · {len(batch.incidents)}",
+    ]
+    if batch.truncated_cluster_count:
+        lines.append(f"- **调查上限截断 · {batch.truncated_cluster_count} 个候选簇未调查**")
+    lines.extend(["", "## Incident 索引", ""])
+    for incident in batch.incidents:
+        number = incident.incident_id
+        title = _text(incident.trigger_alerts[0].alert.rule_name)
+        lines.append(f"- [Incident {number}](#incident-{number}) · {title}")
+    if not batch.incidents:
+        lines.append("暂无。")
+    for incident in batch.incidents:
+        number = incident.incident_id
+        title = _text(incident.trigger_alerts[0].alert.rule_name)
+        lines.extend(["", f'<a id="incident-{number}"></a>', "", f"## Incident {number}：{title}", ""])
+        for label, alerts in (("触发", incident.trigger_alerts), ("吸收", incident.absorbed_alerts)):
+            duplicates = sum(item.duplicate_count for item in alerts)
+            lines.append(f"- {label}告警 · {len(alerts)} 条代表告警，另折叠 {duplicates} 条重复命中")
+            for item in alerts:
+                alert = item.alert
+                lines.append(f"  - {_text(alert.rule_name)} · {_text(alert.host)} · "
+                             f"{_log_reference(alert.matched_log_id)} · 折叠 {item.duplicate_count} 条")
+        lines.extend(["", *_report_lines(incident.report, "###")])
     return "\n".join(lines) + "\n"
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return number
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="从本地 JSONL 证据生成 APT 日志溯源报告")
     parser.add_argument("--log-path", type=Path, help="JSONL 文件或日志目录")
     parser.add_argument("--rules-path", type=Path, help="Sigma YAML 规则目录")
-    parser.add_argument("--alert", help="手动告警的 JSON 文件路径或 JSON 对象")
+    alert_mode = parser.add_mutually_exclusive_group()
+    alert_mode.add_argument("--alert", help="手动告警的 JSON 文件路径或 JSON 对象")
+    alert_mode.add_argument("--all-alerts", action="store_true", help="按候选簇调查扫描命中的告警")
+    parser.add_argument("--max-incidents", type=_positive_int, default=5, help="最多调查的候选簇数，默认 5")
     parser.add_argument("--alert-index", type=int, default=1, help="自动扫描命中序号，从 1 开始")
     parser.add_argument("--output", type=Path, default=Path("report.md"), help="Markdown 报告路径")
     parser.add_argument("--trace-output", type=Path, help="Override the default .trace.json path")
@@ -121,15 +166,22 @@ def main(argv: list[str] | None = None) -> int:
                 if not alerts:
                     print("没有匹配的 Sigma 告警。可用 --alert 指定手动告警。")
                     return 0
-                if not 1 <= args.alert_index <= len(alerts):
-                    raise ValueError(f"--alert-index 必须在 1 到 {len(alerts)} 之间")
-                alert = alerts[args.alert_index - 1]
-                print(f"调查第 {args.alert_index}/{len(alerts)} 条告警：{alert.rule_name}", flush=True)
+                if not args.all_alerts:
+                    if not 1 <= args.alert_index <= len(alerts):
+                        raise ValueError(f"--alert-index 必须在 1 到 {len(alerts)} 之间")
+                    alert = alerts[args.alert_index - 1]
+                    print(f"调查第 {args.alert_index}/{len(alerts)} 条告警：{alert.rule_name}", flush=True)
             agent = APTHunterAgent(engine, settings)
-            report = agent.run(alert)
-        args.output.write_text(render_report(report), encoding="utf-8")
+            if args.all_alerts:
+                report, trace = investigate_alerts(engine, agent, alerts, args.max_incidents)
+                markdown = render_multi_report(report)
+            else:
+                report = agent.run(alert)
+                trace = agent.trace
+                markdown = render_report(report)
+        args.output.write_text(markdown, encoding="utf-8")
         report_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        trace_path.write_text(json.dumps(agent.trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"报告已生成：{args.output.resolve()}")
     except (APIError, httpx.TransportError, IncompleteStreamError) as exc:
         status = f" (HTTP {exc.status_code})" if isinstance(exc, APIStatusError) else ""

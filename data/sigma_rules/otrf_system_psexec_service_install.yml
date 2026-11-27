@@ -1,0 +1,16 @@
+title: OTRF System PsExec Service Installation
+description: Windows recorded installation of the default PsExec service. Review the remote logon and service execution context.
+status: experimental
+level: medium
+logsource:
+  product: windows
+  service: system
+detection:
+  selection:
+    EventID: 7045
+    Channel: System
+    ServiceName: PSEXESVC
+  condition: selection
+tags:
+  - attack.execution
+  - attack.t1569.002

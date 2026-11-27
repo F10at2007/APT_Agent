@@ -1,0 +1,17 @@
+title: OTRF Sysmon SDCLT From Command Prompt
+description: Sysmon recorded SDCLT launched by the Windows command interpreter. Review the surrounding process and registry activity for possible UAC bypass.
+status: experimental
+level: high
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    EventID: 1
+    Channel: 'Microsoft-Windows-Sysmon/Operational'
+    Image|endswith: '\sdclt.exe'
+    ParentImage|endswith: '\cmd.exe'
+  condition: selection
+tags:
+  - attack.privilege-escalation
+  - attack.t1548.002

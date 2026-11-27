@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from time import perf_counter, sleep
 from typing import Iterable, cast
@@ -116,7 +117,7 @@ class APTHunterAgent:
         self._validation_retries: list[str] = []
         self._stream_usage_supported = True
 
-    def run(self, alert: InitialAlert) -> AttackChainReport:
+    def run(self, alert: InitialAlert, extra_alerts: Sequence[InitialAlert] = ()) -> AttackChainReport:
         self._tool_trace = []
         self._model_trace = []
         self._validation_retries = []
@@ -128,33 +129,40 @@ class APTHunterAgent:
             "model_requests": self._model_trace,
             "validation_retries": self._validation_retries,
         }
-        arguments = {"log_id": alert.matched_log_id}
-        started = perf_counter()
-        records = self.tools.execute_tool("get_log_by_id", arguments)
-        self._record_tool(0, "get_log_by_id", arguments, len(records), started)
-        if not isinstance(records, list) or not records:
-            raise ValueError(f"找不到初始告警引用的日志 ID：{alert.matched_log_id}")
-        anchor = LogRecord.model_validate(records[0])
-        if anchor.host != alert.host or parse_timestamp(anchor.timestamp) != parse_timestamp(alert.timestamp):
-            raise ValueError("初始告警的主机或时间与原始日志不一致")
-
-        evidence = {anchor.log_id: anchor}
-        seen_log_ids = {anchor.log_id}
-        seen_raw_log_ids = {anchor.log_id}
+        triggers = [alert, *extra_alerts]
+        evidence = {}
+        raw_context = []
+        for trigger in triggers:
+            if trigger.matched_log_id not in evidence:
+                arguments = {"log_id": trigger.matched_log_id}
+                started = perf_counter()
+                records = self.tools.execute_tool("get_log_by_id", arguments)
+                self._record_tool(0, "get_log_by_id", arguments, len(records), started)
+                if not records:
+                    raise ValueError(f"找不到初始告警引用的日志 ID：{trigger.matched_log_id}")
+                anchor = LogRecord.model_validate(records[0])
+                evidence[anchor.log_id] = anchor
+                raw_context.append(_tool_context(records[0], include_raw=True))
+            anchor = evidence[trigger.matched_log_id]
+            if anchor.host != trigger.host or parse_timestamp(anchor.timestamp) != parse_timestamp(trigger.timestamp):
+                raise ValueError("初始告警的主机或时间与原始日志不一致")
+        seen_log_ids = set(evidence)
+        seen_raw_log_ids = set(evidence)
+        trigger_context = {
+            "initial_alert": alert.model_dump(),
+            "get_log_by_id_result": raw_context,
+        }
+        if extra_alerts:
+            trigger_context["trigger_alerts"] = [trigger.model_dump(mode="json") for trigger in triggers]
+            self.trace["trigger_alerts"] = trigger_context["trigger_alerts"]
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": json.dumps(
-                    {
-                        "initial_alert": alert.model_dump(),
-                        "get_log_by_id_result": [_tool_context(records[0], include_raw=True)],
-                    },
-                    ensure_ascii=False,
-                ),
+                "content": json.dumps(trigger_context, ensure_ascii=False),
             },
         ]
-        print("[线索] get_log_by_id -> 返回 1 条", flush=True)
+        print(f"[线索] get_log_by_id -> 返回 {len(evidence)} 条", flush=True)
         if self.client is not None:
             report = self._investigate(self.client, messages, evidence, seen_log_ids, seen_raw_log_ids)
         else:
