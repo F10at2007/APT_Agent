@@ -1,14 +1,50 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
-from import_otrf_sysmon import main
+from import_otrf_sysmon import DATASETS, DOWNLOAD_TIMEOUT, main
 from src.schema import LogRecord
 
 
 class ImporterTests(unittest.TestCase):
+    def test_list_datasets_without_download(self):
+        output = StringIO()
+        with redirect_stdout(output), patch("import_otrf_sysmon.urlopen") as download:
+            self.assertEqual(main(["--list-datasets"]), 0)
+        self.assertEqual(dict(line.split("\t") for line in output.getvalue().splitlines()), DATASETS)
+        download.assert_not_called()
+
+    def test_named_dataset_download_and_script_block_mapping(self):
+        channel = "Microsoft-Windows-PowerShell/Operational"
+        script = "Write-Output 'example'\nWrite-Output 'line 2'"
+        common = {"Hostname": "host-a", "@timestamp": "2025-01-01T00:02:00Z"}
+        entries = [
+            dict(common, Channel=channel, EventID=4104, ScriptBlockText=script, CommandLine="other"),
+            dict(common, Channel=channel, EventID=4103, ScriptBlockText="ignore"),
+            dict(common, Channel="Microsoft-Windows-Sysmon/Operational", EventID=1),
+        ]
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as zipped:
+            zipped.writestr("host.json", "\n".join(map(json.dumps, entries)))
+
+        dataset = "apt29_day1"
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = directory / f"otrf_{dataset}.jsonl"
+        with patch("import_otrf_sysmon.LOG_DIR", directory), patch("import_otrf_sysmon.urlopen") as download:
+            download.return_value.__enter__.return_value.read.return_value = buffer.getvalue()
+            self.assertEqual(main(["--dataset", dataset]), 0)
+            download.assert_called_once_with(DATASETS[dataset], timeout=DOWNLOAD_TIMEOUT)
+            script_event, sysmon_event = map(LogRecord.model_validate_json, path.read_text().splitlines())
+            self.assertEqual((script_event.channel, script_event.event_id, script_event.command_line), (channel, "4104", script))
+            self.assertEqual(sysmon_event.event_id, "1")
+            self.assertEqual(main(["--dataset", dataset, "--sysmon-only"]), 0)
+            self.assertEqual(len(path.read_text().splitlines()), 1)
+
     def test_mixed_archive_and_sysmon_only(self):
         common = {"Hostname": "host-a", "@timestamp": "2025-01-01T00:02:00.1234567Z"}
         accounts = {"Channel": "Security", "SubjectUserName": "analyst", "IpAddress": "10.0.0.2"}

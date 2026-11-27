@@ -21,6 +21,21 @@ class LogEngineTests(unittest.TestCase):
         self.assertIsNone(row.channel)
         self.assertEqual(engine.query_time_window("host-a", "2025-01-01T00:02:00Z")[0]["log_id"], "legacy")
 
+    def test_literal_search_in_raw_structured_and_across_fields(self):
+        engine = self.engine([
+            record("first", target_filename="Alpha", raw_msg="Tail_Only rest"),
+            record("second", target_filename="tail_only", raw_msg="Another payload"),
+            record("other", raw_msg="TailXOnly"),
+        ])
+        for term, expected in (
+            ("TAIL_ONLY", ["first", "second"]),
+            ("Tail_Only rest", ["first"]),
+            ("Alpha Tail_Only", ["first"]),
+        ):
+            with self.subTest(term=term):
+                rows = engine.search_entity_across_hosts(term)
+                self.assertEqual([row["log_id"] for row in rows], expected)
+
     def test_noisy_window(self):
         noise = [
             record(f"noise-{i}", f"2025-01-01T00:{i // 60:02}:{i % 60:02}Z", event_id="10")

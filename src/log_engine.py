@@ -22,6 +22,7 @@ Direction = Literal["before", "after", "around"]
 MAX_QUERY_LIMIT = 100
 PROCESS_TREE_DEPTH = 8
 SELECT_LOG_FIELDS = ", ".join(f'"{field}"' for field in LOG_FIELDS)
+STRUCTURED_LOG_FIELDS = ", ".join(f'"{field}"' for field in LOG_FIELDS if field != "raw_msg")
 SUMMARY_FIELDS = ("channel", "host", "event_id", "process_name", "dst_ip")
 LOGGER = logging.getLogger(__name__)
 # Keep time comparisons independent of the machine timezone and the ICU extension.
@@ -298,8 +299,18 @@ class LogEngine:
             raise ValueError("keyword must not be empty")
         size = self._page_limit(limit, offset)
         conditions, params = self._filters(host, start_time, end_time, event_ids, exclude_event_ids)
-        conditions.append(f"contains(lower(concat_ws(' ', {SELECT_LOG_FIELDS})), lower(?))")
-        return self._query(" AND ".join(conditions), [*params, keyword], size, offset)
+        # A term without a space cannot span the separator between fields. Search
+        # raw payloads separately to avoid copying them into a new string per row.
+        if " " in keyword:
+            conditions.append(f"contains(lower(concat_ws(' ', {SELECT_LOG_FIELDS})), lower(?))")
+            params.append(keyword)
+        else:
+            conditions.append(
+                f"(contains(lower(concat_ws(' ', {STRUCTURED_LOG_FIELDS})), lower(?)) "
+                "OR contains(lower(raw_msg), lower(?)))"
+            )
+            params.extend((keyword, keyword))
+        return self._query(" AND ".join(conditions), params, size, offset)
 
     def get_log_by_id(self, log_id: str) -> list[LogRow]:
         return self.get_logs_by_ids([log_id])

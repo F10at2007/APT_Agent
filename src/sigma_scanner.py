@@ -23,6 +23,7 @@ FIELD_MAP = {
     "parentimage": """coalesce(parent_image, json_extract_string(TRY_CAST(raw_msg AS JSON), '$.ParentImage'),
                                parent_process)""",
     "commandline": '"command_line"',
+    "scriptblocktext": '"command_line"',
     "user": '"user"',
     "sourceip": '"src_ip"',
     "destinationip": '"dst_ip"',

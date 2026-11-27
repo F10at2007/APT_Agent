@@ -20,6 +20,28 @@ class SigmaScannerTests(unittest.TestCase):
             yaml.safe_dump({"title": "Standard", "detection": detection}), encoding="utf-8",
         )
 
+    def test_bundled_otrf_rules_match_their_own_windows_event_types(self):
+        sysmon = {"event_id": "10", "channel": "Microsoft-Windows-Sysmon/Operational",
+                  "image": r"C:\Windows\PowerShell.exe", "target_image": r"C:\Windows\LSASS.EXE"}
+        script = {"event_id": "4104", "channel": "Microsoft-Windows-PowerShell/Operational",
+                  "command_line": "Invoke-Command -ComputerName example.invalid"}
+        rows = [
+            record("process-access", **sysmon),
+            record("other-target", **(sysmon | {"target_image": r"C:\Windows\Notepad.exe"})),
+            record("remote-script", **script),
+            record("local-script", **(script | {"command_line": "Invoke-Command"})),
+            record("wrong-channel", **(script | {"channel": "Security"})),
+            record("original", event_id="1", process_name="sc.exe"),
+        ]
+        rules = Path(__file__).resolve().parents[1] / "data" / "sigma_rules"
+        with LogEngine(write_logs(self.directory, rows)) as engine:
+            alerts = {alert.matched_log_id: alert.rule_name for alert in SigmaScanner(rules).scan(engine)}
+        self.assertEqual(alerts, {
+            "process-access": "OTRF Sysmon PowerShell Access to LSASS",
+            "remote-script": "OTRF PowerShell Remote Script Block",
+            "original": "OTRF Sysmon Service Control Process",
+        })
+
     def test_standard_fields_bool_lists_and_modifiers(self):
         self.rule({
             "selection_exe": {
