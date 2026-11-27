@@ -23,6 +23,14 @@ class RenderTests(unittest.TestCase):
         for text in (r"\-", r"\+", r"\{", "[link]", "**bold**", "\n# external"):
             self.assertNotIn(text, markdown)
 
+    def test_clock_skew_note_is_node_metadata(self):
+        row = record("ref")
+        data = report_data([node(row, description="进程启动。", clock_skew_note="同主机时钟偏差 1 秒。")])
+
+        markdown = main.render_report(AttackChainReport.model_validate(data))
+
+        self.assertIn("- 证据日志 ID · ` ref `\n- 时钟偏差说明 · 同主机时钟偏差 1 秒。\n\n进程启动。\n", markdown)
+
     def test_cli_writes_trace_and_structured_report(self):
         with tempfile.TemporaryDirectory() as directory:
             row = record("ref")

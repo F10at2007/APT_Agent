@@ -46,6 +46,38 @@ class AgentResilienceTests(unittest.TestCase):
         self.assertNotIn("response_format", second.kwargs)
         self.assertNotIn("response_format", third.kwargs)
 
+    def test_chinese_bad_request_disables_json_mode(self):
+        client = Mock()
+        request = httpx.Request("POST", "https://example.invalid")
+        unsupported = BadRequestError(
+            "参数不支持", response=httpx.Response(400, request=request), body=None,
+        )
+        client.chat.completions.create.side_effect = [
+            unsupported, completion(json.dumps(report_data([node(self.rows[0])]))),
+        ]
+
+        report = self.agent._finalize(client, [], self.evidence)
+
+        self.assertEqual(report.timeline[0].supporting_log_ids, ["creation"])
+        first, second = client.chat.completions.create.call_args_list
+        self.assertEqual(first.kwargs["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", second.kwargs)
+        self.assertEqual(self.agent._model_trace[0]["fallback"], "json_mode_unsupported")
+
+    def test_retry_reports_evidence_coordinates_for_each_mismatched_node(self):
+        client = Mock()
+        invalid = report_data([node(row, index, host="wrong-host") for index, row in enumerate(self.rows[:2], 1)])
+        valid = report_data([node(row, index) for index, row in enumerate(self.rows[:2], 1)])
+        client.chat.completions.create.side_effect = [completion(json.dumps(invalid)), completion(json.dumps(valid))]
+        messages = []
+
+        self.agent._finalize(client, messages, self.evidence)
+
+        feedback = messages[-1]["content"]
+        for index, row in enumerate(self.rows[:2], 1):
+            candidates = [{key: row[key] for key in ("log_id", "host", "timestamp")}]
+            self.assertIn(json.dumps({"step_index": index, "candidates": candidates}), feedback)
+
     def test_bounded_exponential_retry(self):
         request = httpx.Request("POST", "https://example.invalid")
         transient = APIConnectionError(request=request)

@@ -238,9 +238,29 @@ class LogEngine:
                     break
                 visited.update(frontier)
             related.update(visited)
+        related_guids = sorted(related)
+        related_pids = {
+            value for (value,) in self._connection.execute(
+                "SELECT DISTINCT lower(pid) FROM logs WHERE host = ? "
+                "AND lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) AND pid <> ''",
+                [host, related_guids],
+            ).fetchall()
+        }
+        if pid:
+            related_pids.add(pid.lower())
+        # Security 4688 can encode the same PID in hex that Sysmon stores in decimal.
+        for value in tuple(related_pids):
+            try:
+                number = int(value, 16 if value.startswith("0x") else 10)
+            except ValueError:
+                continue
+            related_pids.update((str(number), hex(number)))
+        pids = sorted(related_pids)
         return self._query(
-            "host = ? AND lower(process_guid) IN (SELECT unnest(?::VARCHAR[]))",
-            [host, sorted(related)], size,
+            "host = ? AND (lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) "
+            "OR (coalesce(process_guid, '') = '' AND (lower(pid) IN (SELECT unnest(?::VARCHAR[])) "
+            "OR lower(parent_pid) IN (SELECT unnest(?::VARCHAR[])))))",
+            [host, related_guids, pids, pids], size,
         )
 
     def summarize_logs(

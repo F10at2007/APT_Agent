@@ -208,7 +208,9 @@ class APTHunterAgent:
             print(f"[Step {step}] {name} -> 返回 0 条（参数错误）", flush=True)
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         if isinstance(result, dict):
-            self._record_tool(step, name, arguments, sum(map(len, result.values())), started)
+            group_count = sum(map(len, result.values()))
+            self._record_tool(step, name, arguments, group_count, started)
+            print(f"[Step {step}] {name} -> 返回 {group_count} 项分组", flush=True)
             return json.dumps({"groups": result}, ensure_ascii=False)
         self._record_tool(step, name, arguments, len(result), started)
         include_raw = name in RAW_LOG_TOOLS
@@ -248,11 +250,7 @@ class APTHunterAgent:
             try:
                 result = self._complete(client, messages, "finalize", attempt + 1, **options)
             except APIStatusError as exc:
-                description = str(exc).lower()
-                format_error = getattr(exc, "param", None) == "response_format" or any(
-                    term in description for term in ("response_format", "json_object", "json mode")
-                )
-                if not json_mode or exc.status_code not in {400, 422} or not format_error:
+                if not json_mode or exc.status_code not in {400, 422}:
                     raise
                 json_mode = False
                 self._model_trace[-1]["fallback"] = "json_mode_unsupported"
@@ -280,6 +278,7 @@ class APTHunterAgent:
     @staticmethod
     def _verify_report(report: AttackChainReport, evidence: dict[str, LogRecord]) -> None:
         latest_by_host: dict[str, datetime] = {}
+        mismatched_anchors = []
         for index, node in enumerate(report.timeline, start=1):
             if node.step_index != index:
                 raise ValueError("时间线 step_index 必须从 1 连续递增")
@@ -294,13 +293,25 @@ class APTHunterAgent:
                 and parse_timestamp(evidence[log_id].timestamp) == timestamp
                 for log_id in ids
             ):
-                raise ValueError(f"第 {index} 个节点的主机和时间无法对应到同一条引用日志")
+                candidates = [
+                    {"log_id": log_id, "host": evidence[log_id].host, "timestamp": evidence[log_id].timestamp}
+                    for log_id in node.supporting_log_ids
+                ]
+                mismatched_anchors.append({"step_index": index, "candidates": candidates})
+                continue
             # Clocks on different hosts need not agree. Bound inversions against
             # each host's latest timestamp, even when hosts alternate in the chain.
             latest = latest_by_host.get(node.host, timestamp)
             if latest - timestamp > SAME_HOST_SKEW:
                 raise ValueError(f"step {index} exceeds the 5-second same-host clock skew allowance")
             latest_by_host[node.host] = max(latest, timestamp)
+        if mismatched_anchors:
+            raise ValueError(
+                "节点的主机和时间无法对应到同一条引用日志。"
+                "请为每个列出的节点从同一个候选项逐字复制 host 和 timestamp，"
+                "再根据该日志重排节点，或删除证据不足的节点："
+                + json.dumps(mismatched_anchors, ensure_ascii=False)
+            )
         if len(set(report.affected_hosts)) != len(report.affected_hosts):
             raise ValueError("affected_hosts contains duplicates")
         if set(report.affected_hosts) - {node.host for node in report.timeline}:

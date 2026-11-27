@@ -5,6 +5,8 @@ __pycache__/
 venv/
 .pytest_cache/
 data/logs/*.jsonl
-report.md
+report*.md
+report*.json
+report*.trace.json
 .codegraph/
 .projectmem/

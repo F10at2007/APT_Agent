@@ -53,6 +53,26 @@ class LogEngineTests(unittest.TestCase):
             rows = engine.get_process_tree("host-a", **selector)
             self.assertEqual([row["log_id"] for row in rows], ["a", "b", "c", "d", "e"])
 
+    def test_process_tree_includes_guidless_security_events_by_pid(self):
+        engine = self.engine([
+            record("sysmon-parent", process_guid="A", pid="24", event_id="1"),
+            record("sysmon-child", process_guid="B", parent_process_guid="A", pid="42",
+                   process_name="cmd.exe", event_id="1"),
+            record("security-parent", channel="Security", event_id="4688", process_guid=None, pid="24"),
+            record("security-child", channel="Security", event_id="4688", process_guid=None, pid="0x2A"),
+            record("security-descendant", channel="Security", event_id="4688", pid="59", parent_pid="0x2a"),
+            record("security-requested", channel="Security", event_id="4688", pid="100"),
+            record("different-guid", process_guid="C", pid="24"),
+            record("different-host", host="host-b", channel="Security", event_id="4688", pid="42"),
+        ])
+        expected = {"sysmon-parent", "sysmon-child", "security-parent", "security-child", "security-descendant"}
+        for selector in ({"process_guid": "b"}, {"pid": "42"}, {"process_name": "cmd.exe"}):
+            with self.subTest(selector=selector):
+                rows = engine.get_process_tree("host-a", **selector)
+                self.assertEqual({row["log_id"] for row in rows}, expected)
+        rows = engine.get_process_tree("host-a", process_guid="B", pid="100")
+        self.assertEqual({row["log_id"] for row in rows}, expected | {"security-requested"})
+
     def test_filtered_search_summary_and_exact_batch(self):
         engine = self.engine([
             record("1", event_id="3", dst_ip="10.0.0.1"),

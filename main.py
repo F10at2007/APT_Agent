@@ -74,9 +74,9 @@ def render_report(report: AttackChainReport) -> str:
                 f"- MITRE 技术编号 · {_text(node.mitre_technique) if node.mitre_technique else '未知'}",
                 f"- 置信度 · {node.confidence}",
                 f"- 证据日志 ID · {log_ids}",
+                *([f"- 时钟偏差说明 · {_text(node.clock_skew_note)}"] if node.clock_skew_note else []),
                 "",
                 _text(node.description),
-                *([_text(node.clock_skew_note)] if node.clock_skew_note else []),
                 "",
             ]
         )
