@@ -55,7 +55,7 @@ def _convert(source: TextIO, member: str, output: TextIO, *, sysmon_only: bool =
             system = (channel == "system" or provider == "service control manager") and event_id == "7045"
             if not sysmon and (sysmon_only or not (security or system)):
                 continue
-            stamp = entry.get("UtcTime") or entry.get("EventTime") or entry.get("@timestamp")
+            stamp = entry.get("UtcTime") or entry.get("@timestamp") or entry.get("EventTime")
             access = sysmon and event_id == "10"
             image = entry.get("SourceImage") if access else (
                 entry.get("Image") or entry.get("NewProcessName") or entry.get("ProcessName")

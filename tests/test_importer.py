@@ -47,3 +47,41 @@ class ImporterTests(unittest.TestCase):
             self.assertEqual((rows["7045"].service_name, rows["7045"].command_line), ("Sample", r"C:\sample.exe"))
             self.assertEqual(main([str(archive), "--output", str(output), "--sysmon-only"]), 0)
             self.assertEqual(len(output.read_text().splitlines()), 1)
+
+    def test_prefers_utc_timestamp_over_naive_event_time(self):
+        entries = [
+            {
+                "Hostname": "host-a",
+                "Channel": "Microsoft-Windows-Sysmon/Operational",
+                "EventID": 1,
+                "UtcTime": "2020-08-05 07:48:29.192",
+                "@timestamp": "2020-08-05T07:48:30.681Z",
+                "Image": r"C:\Windows\System32\sc.exe",
+            },
+            {
+                "Hostname": "host-a",
+                "Channel": "Security",
+                "EventID": 4624,
+                "EventTime": "2020-08-05 03:48:50",
+                "@timestamp": "2020-08-05T07:48:51.819Z",
+                "TargetUserName": "pgustavo",
+            },
+            {
+                "Hostname": "host-a",
+                "Channel": "Security",
+                "EventID": 4688,
+                "EventTime": "2020-08-05 03:48:29",
+                "NewProcessName": r"C:\Windows\System32\cmd.exe",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "mixed.jsonl"
+            source.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+            output = Path(directory) / "logs.jsonl"
+            self.assertEqual(main([str(source), "--output", str(output)]), 0)
+            rows = {
+                row.event_id: row for row in map(LogRecord.model_validate_json, output.read_text().splitlines())
+            }
+            self.assertEqual(rows["1"].timestamp, "2020-08-05T07:48:29.192000+00:00")
+            self.assertEqual(rows["4624"].timestamp, "2020-08-05T07:48:51.819000+00:00")
+            self.assertEqual(rows["4688"].timestamp, "2020-08-05T03:48:29+00:00")
