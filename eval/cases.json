@@ -13,7 +13,7 @@
       {"channel": "Security", "event_id": "4688"},
       {"channel": "Security", "event_id": "5145"}
     ],
-    "mitre_candidates": ["T1007", "T1021.002", "T1059.003"],
+    "expected_mitre": [["T1007"], ["T1021.002"]],
     "max_validation_retries": 0
   },
   {
@@ -29,7 +29,7 @@
       {"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": "10"},
       {"channel": "Security", "event_id": "4688"}
     ],
-    "mitre_candidates": ["T1003", "T1003.001", "T1033", "T1059.001"],
+    "expected_mitre": [["T1003", "T1003.001"]],
     "max_validation_retries": 1
   },
   {
@@ -47,7 +47,7 @@
       {"channel": "Security", "event_id": "4624"},
       {"channel": "System", "event_id": "7045"}
     ],
-    "mitre_candidates": ["T1021.002", "T1021.006", "T1047", "T1059.001", "T1543.003", "T1569.002"],
+    "expected_mitre": [["T1059.001"], ["T1021.006"], ["T1569.002", "T1543.003", "T1021.002"]],
     "max_validation_retries": 1
   }
 ]

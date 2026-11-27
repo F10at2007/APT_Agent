@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from eval.run_eval import Case, Trace, run_case, score_report
+from eval.run_eval import Case, EvalReport, Trace, run_case, score_report
 from src.log_engine import LogEngine
 from src.schema import AttackChainReport
 from support import node, record, report_data, write_logs
@@ -13,16 +13,19 @@ from support import node, record, report_data, write_logs
 class EvalTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.anchor = record("anchor", channel="Sysmon", event_id="1", image=r"C:\example\sample.exe")
+        self.anchor = record("anchor", channel="Sysmon", event_id="1", image=r"C:\example\sample.exe",
+                             process_guid="{sample}")
+        self.network = record("network", "2025-01-01T00:01:59Z", channel="Sysmon", event_id="3",
+                              process_guid="{sample}")
         self.remote = record("remote", host="host-b", channel="Security", event_id="4624", user="example-user")
-        self.log_path = write_logs(self.directory, [self.anchor, self.remote])
+        self.log_path = write_logs(self.directory, [self.anchor, self.remote, self.network])
         self.engine = self.enterContext(LogEngine(self.log_path))
         self.case = Case.model_validate({
             "id": "test", "log_path": self.log_path, "report_path": self.directory / "report.json",
             "rule_name": "Example alert", "anchor_log_id": "anchor", "expected_hosts": ["host-a", "host-b"],
             "expected_entities": ["sample.exe", "example-user"], "expected_channels": ["Sysmon", "Security"],
             "expected_events": [{"channel": "Sysmon", "event_id": "1"}, {"channel": "Security", "event_id": "4624"}],
-            "mitre_candidates": ["T1059.003"], "max_validation_retries": 0,
+            "expected_mitre": [["T1059", "T1059.003"]], "max_validation_retries": 0,
         })
         self.report = report_data([
             node(self.anchor, description="Observed sample.exe", mitre_technique="T1059.003"),
@@ -36,7 +39,7 @@ class EvalTests(unittest.TestCase):
                 "host": self.anchor["host"], "timestamp": self.anchor["timestamp"], "summary": "Example event",
             },
             "model_requests": [{"phase": "finalize", "duration_ms": 1500, "usage": {"total_tokens": 52}}],
-            "report": report, "validation_retries": [],
+            "report": report if isinstance(report, dict) else report.model_dump(), "validation_retries": [],
         })
 
     def score(self):
@@ -56,7 +59,7 @@ class EvalTests(unittest.TestCase):
         model.assert_not_called()
         self.assertEqual(score.issues, [])
         self.assertEqual((score.reference_hit, score.coordinate_hit, score.host_recall, score.entity_recall), (1, 1, 1, 1))
-        self.assertEqual((score.channel_coverage, score.event_coverage, score.mitre_reasonable), (1, 1, 1))
+        self.assertEqual((score.channel_coverage, score.event_coverage, score.mitre_recall), (1, 1, 1))
         self.assertEqual((score.request_seconds, score.tokens, score.validation_retries), (1.5, 52, 0))
 
     def test_missing_host_and_channel_reduce_recall(self):
@@ -65,6 +68,47 @@ class EvalTests(unittest.TestCase):
         score = self.score()
         self.assertEqual((score.host_recall, score.channel_coverage, score.event_coverage), (0.5, 0.5, 0.5))
         self.assertTrue(any("Missing hosts" in issue for issue in score.issues))
+
+    def test_valid_extra_mitre_is_informational(self):
+        self.report["timeline"][1]["mitre_technique"] = "T1021.002"
+        score = self.score()
+        self.assertEqual(score.issues, [])
+        self.assertEqual(score.extra_mitre, ["T1021.002"])
+
+    def test_missing_mitre_group_lowers_recall(self):
+        self.case.expected_mitre.append(["T1021.002"])
+        score = self.score()
+        self.assertEqual(score.mitre_recall, 0.5)
+        self.assertIn("Missing MITRE groups: T1021.002", score.issues)
+
+    def test_forbidden_mitre_fails(self):
+        self.case.forbidden_mitre = ["T1021.002"]
+        self.report["timeline"][1]["mitre_technique"] = "T1021.002"
+        score = self.score()
+        self.assertIn("Forbidden MITRE codes: T1021.002", score.issues)
+        self.assertEqual(score.extra_mitre, [])
+
+    def test_malformed_mitre_fails_scoring(self):
+        self.report["timeline"][1]["mitre_technique"] = "T1021.02"
+        report = EvalReport.model_validate_json(json.dumps(self.report))
+        score = score_report(self.case, self.engine, report, self.trace(report))
+        self.assertIn("Malformed MITRE codes: T1021.02", score.issues)
+        self.assertEqual(score.extra_mitre, [])
+
+    def test_same_process_creation_after_network_is_diagnostic(self):
+        for order in ([1, 2, 3], [2, 1, 3]):
+            with self.subTest(order=order):
+                self.report["timeline"] = sorted([
+                    node(self.network, order[0]),
+                    node(self.anchor, order[1], description="Observed sample.exe", mitre_technique="T1059.003"),
+                    node(self.remote, order[2], description="Authentication for example-user"),
+                ], key=lambda entry: entry["step_index"])
+                score = self.score()
+                self.assertEqual(score.issues, [])
+                self.assertEqual(len(score.causal_warnings), 1)
+                self.assertIn("EventID 3", score.causal_warnings[0])
+                self.assertIn("timestamps differ by 1s", score.causal_warnings[0])
+                self.assertEqual("timeline order" in score.causal_warnings[0], order[0] == 1)
 
     def test_forged_id_reduces_reference_and_coordinate_hit(self):
         self.report["timeline"][1]["supporting_log_ids"] = ["made-up"]
