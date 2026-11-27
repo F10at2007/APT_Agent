@@ -66,6 +66,7 @@ class APTHunterAgent:
         self._model_trace = []
         self._validation_retries = []
         self.trace = {
+            "model": self.settings.model_name,
             "initial_alert": alert.model_dump(mode="json"),
             "tool_calls": self._tool_trace,
             "model_requests": self._model_trace,
@@ -126,7 +127,8 @@ class APTHunterAgent:
         phase: str, step: int, **kwargs: object,
     ) -> ChatCompletion:
         if self.settings.disable_thinking:
-            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+            thinking = "enabled" if phase == "finalize" and self.settings.finalize_thinking else "disabled"
+            kwargs["extra_body"] = {"thinking": {"type": thinking}}
         for attempt in range(MAX_REQUEST_RETRIES + 1):
             started = perf_counter()
             entry = {"phase": phase, "step": step, "attempt": attempt + 1}

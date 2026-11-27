@@ -22,7 +22,7 @@ Direction = Literal["before", "after", "around"]
 MAX_QUERY_LIMIT = 100
 PROCESS_TREE_DEPTH = 8
 SELECT_LOG_FIELDS = ", ".join(f'"{field}"' for field in LOG_FIELDS)
-SUMMARY_FIELDS = ("host", "event_id", "process_name", "dst_ip")
+SUMMARY_FIELDS = ("channel", "host", "event_id", "process_name", "dst_ip")
 LOGGER = logging.getLogger(__name__)
 # Keep time comparisons independent of the machine timezone and the ICU extension.
 # DuckDB needs explicit seconds when parsing a timestamp with a UTC offset.
@@ -198,8 +198,14 @@ class LogEngine:
     def get_process_tree(
         self, host: str, process_name: str | None = None, limit: int | None = None,
         *, process_guid: str | None = None, pid: str | None = None,
+        event_ids: list[str] | None = None, exclude_event_ids: list[str] | None = None,
     ) -> list[LogRow]:
         size = self._page_limit(limit)
+        conditions, params = self._filters(
+            host=host, event_ids=event_ids, exclude_event_ids=exclude_event_ids
+        )
+        # Keep event filters out of seed lookup and GUID/PID traversal.
+        where = " AND ".join(conditions)
         if process_guid:
             seeds = {process_guid.lower()}
         else:
@@ -218,8 +224,8 @@ class LogEngine:
             }
             if not seeds:
                 return self._query(
-                    f"host = ? AND (lower({field}) = lower(?) OR lower({fallback}) = lower(?))",
-                    [host, value, value], size,
+                    f"{where} AND (lower({field}) = lower(?) OR lower({fallback}) = lower(?))",
+                    [*params, value, value], size,
                 )
 
         related = set(seeds)
@@ -257,10 +263,10 @@ class LogEngine:
             related_pids.update((str(number), hex(number)))
         pids = sorted(related_pids)
         return self._query(
-            "host = ? AND (lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) "
+            f"{where} AND (lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) "
             "OR (coalesce(process_guid, '') = '' AND (lower(pid) IN (SELECT unnest(?::VARCHAR[])) "
             "OR lower(parent_pid) IN (SELECT unnest(?::VARCHAR[])))))",
-            [host, related_guids, pids, pids], size,
+            [*params, related_guids, pids, pids], size,
         )
 
     def summarize_logs(

@@ -4,6 +4,7 @@ import unittest
 from support import record, write_logs
 from src.log_engine import LogEngine
 from src.schema import LogRecord
+from src.tools import LogTools
 
 
 class LogEngineTests(unittest.TestCase):
@@ -32,7 +33,8 @@ class LogEngineTests(unittest.TestCase):
         center = "2025-01-01T00:02:00Z"
         around = engine.query_time_window("host-a", center)
         self.assertEqual([row["log_id"] for row in around[-2:]], ["anchor", "followup"])
-        self.assertEqual(around[0]["log_id"], "noise-95")
+        self.assertEqual(around[0]["log_id"], "noise-105")
+        self.assertEqual(len(around), 17)
         self.assertEqual(engine.query_time_window("host-a", center, direction="before", offset=1)[0]["log_id"], "noise-119")
         self.assertEqual(engine.query_time_window("host-a", center, direction="after", offset=1)[0]["log_id"], "followup")
         filtered = engine.query_time_window("host-a", center, event_ids=["1", "3"], exclude_event_ids=["3"])
@@ -72,6 +74,42 @@ class LogEngineTests(unittest.TestCase):
                 self.assertEqual({row["log_id"] for row in rows}, expected)
         rows = engine.get_process_tree("host-a", process_guid="B", pid="100")
         self.assertEqual({row["log_id"] for row in rows}, expected | {"security-requested"})
+
+    def test_process_tree_event_filters_preserve_guid_expansion(self):
+        tools = LogTools(self.engine([
+            record("root", process_guid="A", event_id="1"),
+            record("bridge", process_guid="B", parent_process_guid="A", event_id="7"),
+            record("seed", process_guid="C", parent_process_guid="B", process_name="cmd.exe", event_id="10"),
+            record("descendant-bridge", process_guid="D", parent_process_guid="C", event_id="12"),
+            record("descendant-noise", process_guid="E", parent_process_guid="D", event_id="13"),
+            record("descendant", process_guid="F", parent_process_guid="E", event_id="1"),
+            record("network", process_guid="F", event_id="3"),
+        ]))
+        filters = {"host": "host-a", "process_name": "cmd.exe", "exclude_event_ids": ["7", "10", "12", "13"]}
+        rows = tools.execute_tool("get_process_tree", filters)
+        self.assertEqual([row["log_id"] for row in rows], ["descendant", "network", "root"])
+        rows = tools.execute_tool("get_process_tree", filters | {"event_ids": ["1", "7"]})
+        self.assertEqual([row["log_id"] for row in rows], ["descendant", "root"])
+
+    def test_process_tree_event_filters_apply_without_guids(self):
+        engine = self.engine([
+            record("parent", process_name="cmd.exe", event_id="4688"),
+            record("child", parent_process="cmd.exe", event_id="4688"),
+            record("noise", process_name="cmd.exe", event_id="10"),
+        ])
+        rows = engine.get_process_tree("host-a", "cmd.exe", exclude_event_ids=["10"])
+        self.assertEqual([row["log_id"] for row in rows], ["child", "parent"])
+
+    def test_summary_groups_all_channels(self):
+        engine = self.engine([
+            record("1", channel="Sysmon"),
+            record("2", channel="Sysmon"),
+            record("3", channel="Security", host="host-b"),
+            record("4", channel="System", host="host-b"),
+            record("5"),
+        ])
+        counts = {row["channel"]: row["count"] for row in engine.summarize_logs()["channel"]}
+        self.assertEqual(counts, {"Sysmon": 2, "Security": 1, "System": 1, None: 1})
 
     def test_filtered_search_summary_and_exact_batch(self):
         engine = self.engine([

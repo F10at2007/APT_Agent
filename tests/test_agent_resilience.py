@@ -94,6 +94,27 @@ class AgentResilienceTests(unittest.TestCase):
             self.agent._complete(client, [], "investigate", 1)
         self.assertEqual(client.chat.completions.create.call_count, 3)
 
+    def test_thinking_mode_by_phase(self):
+        for disable, finalize, expected in (
+            (True, True, ("disabled", "enabled")),
+            (True, False, ("disabled", "disabled")),
+            (False, True, (None, None)),
+        ):
+            for phase, thinking in zip(("investigate", "finalize"), expected):
+                with self.subTest(disable=disable, finalize=finalize, phase=phase):
+                    configured = self.agent.settings.model_copy(update={
+                        "disable_thinking": disable, "finalize_thinking": finalize,
+                    })
+                    agent = APTHunterAgent(self.agent.tools.log_engine, configured)
+                    client = Mock()
+                    client.chat.completions.create.return_value = completion("finished")
+                    agent._complete(client, [], phase, 1)
+                    kwargs = client.chat.completions.create.call_args.kwargs
+                    if thinking is None:
+                        self.assertNotIn("extra_body", kwargs)
+                    else:
+                        self.assertEqual(kwargs["extra_body"], {"thinking": {"type": thinking}})
+
     def test_causal_skew_preserves_evidence_and_host_validation(self):
         nodes = [node(row, index) for index, row in enumerate(self.rows[:3], 1)]
         valid = report_data(nodes)

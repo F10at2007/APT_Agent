@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_QUERY_LIMIT = 50
+DEFAULT_QUERY_LIMIT = 30
 DEFAULT_SIGMA_ALERT_LIMIT = 1000
 DEFAULT_MAX_STEPS = 10
 
@@ -21,6 +21,7 @@ class Settings(BaseModel):
     api_key: SecretStr
     model_name: str
     disable_thinking: bool = False
+    finalize_thinking: bool = False
     request_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     log_path: Path
     sigma_rules_path: Path
@@ -36,6 +37,7 @@ class Settings(BaseModel):
             api_key=SecretStr(os.getenv("API_KEY", "").strip()),
             model_name=os.getenv("MODEL_NAME", "").strip(),
             disable_thinking=os.getenv("DISABLE_THINKING", "").strip().lower() in {"1", "true", "yes", "on"},
+            finalize_thinking=os.getenv("FINALIZE_THINKING", "").strip().lower() in {"1", "true", "yes", "on"},
             request_timeout=float(os.getenv("REQUEST_TIMEOUT", "120.0")),
             log_path=PROJECT_ROOT / os.getenv("LOG_PATH", "data/logs"),
             sigma_rules_path=PROJECT_ROOT / os.getenv("SIGMA_RULES_PATH", "data/sigma_rules"),

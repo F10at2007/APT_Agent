@@ -32,12 +32,11 @@ class TimeWindowArguments(FilterArguments):
     offset: int = Field(default=0, ge=0)
 
 
-class ProcessTreeArguments(StrictModel):
+class ProcessTreeArguments(FilterArguments):
     host: NonEmptyStr
     process_guid: NonEmptyStr | None = None
     pid: NonEmptyStr | None = None
     process_name: NonEmptyStr | None = None
-    limit: int | None = Field(default=None, ge=1, le=MAX_QUERY_LIMIT)
 
 
 class SearchArguments(RangeArguments):
@@ -55,11 +54,23 @@ class BatchLogIdArguments(StrictModel):
 
 RAW_LOG_TOOLS = frozenset({"get_log_by_id", "get_logs_by_ids"})
 Summary = dict[str, list[dict[str, str | int | None]]]
+QUERY_SIZE_GUIDANCE = (
+    "Use a limit of 20–30 by default. Unless needed, exclude noisy Sysmon IDs 7, 10, 12 and 13 "
+    "with exclude_event_ids."
+)
 
 TOOL_DEFINITIONS: dict[str, tuple[type[StrictModel], str]] = {
-    "summarize_logs": (RangeArguments, "Count logs by host, event ID, process or destination IP."),
-    "query_time_window": (TimeWindowArguments, "Find nearest logs around or on either side of a timestamp."),
-    "get_process_tree": (ProcessTreeArguments, "Trace ancestors and descendants on a host. Prefer process_guid."),
+    "summarize_logs": (
+        RangeArguments, "Count logs by channel, host, event ID, process and destination IP. "
+        "Call without filters on the first step to discover all hosts and channels (Sysmon, Security, System).",
+    ),
+    "query_time_window": (
+        TimeWindowArguments, "Find nearest logs around or on either side of a timestamp. " + QUERY_SIZE_GUIDANCE,
+    ),
+    "get_process_tree": (
+        ProcessTreeArguments, "Trace ancestors and descendants on a host. Prefer process_guid. "
+        + QUERY_SIZE_GUIDANCE,
+    ),
     "search_entity_across_hosts": (SearchArguments, "Find a literal keyword with optional host, time and event filters."),
     "get_log_by_id": (LogIdArguments, "Retrieve raw text for one exact log_id."),
     "get_logs_by_ids": (BatchLogIdArguments, "Retrieve raw text for a batch of exact log IDs."),
