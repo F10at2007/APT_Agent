@@ -33,7 +33,16 @@ step_index 从 1 连续递增。affected_hosts 只能填写时间线上受证据
 FINAL_REPORT_PROMPT = (
     "现在进入报告阶段。只输出一个符合下列 JSON Schema 的 JSON 对象。"
     "不要添加 Markdown 代码围栏或额外说明。沿用已经检索到的证据，每个节点用一两句话陈述观察结果。"
+    "根对象和每个 timeline 节点严格使用 Schema 中各自的 properties，不得添加自定义键。"
+    "每个 timestamp 必须逐字复制引用事件中的完整 ISO 8601 日期时间，例如 2025-01-01T00:02:00.123000+00:00。"
+    "任何节点都不能缩写日期、秒、小数秒或时区。返回前逐节点确认 host 和 timestamp 均来自同一条引用日志。"
+    "围绕证据可支持的关键动作合并重复观察，同一动作的补充通道和相邻记录可作为同一节点的佐证。"
+    "用最少的节点保留关键因果链，通常 6 到 8 个节点就足够。"
+    "逐一核对字段拼写，技术编号字段只能写作 mitre_technique。"
     "同主机跨通道时间差超过 5 秒时，可附上其他通道的日志 ID 作为佐证；"
     "需要独立节点时，使用该通道的原始时间并遵守同主机排序约束。\n"
+    "时间线节点格式示例（仅示范键和格式，内容全部替换为实际证据）：\n"
+    '{"step_index":1,"stage":"观察到的事件","mitre_technique":null,"timestamp":"2025-01-01T00:02:00.123000+00:00",'
+    '"host":"example.invalid","description":"日志支持的观察","supporting_log_ids":["example-id"],"confidence":"high"}\n'
     + json.dumps(AttackChainReport.model_json_schema(), ensure_ascii=False)
 )

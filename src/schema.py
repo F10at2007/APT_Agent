@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, WithJsonSchema
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 TIMESTAMP_PATTERN = (
@@ -30,7 +30,14 @@ def _validate_timestamp(value: str) -> str:
     return value
 
 
-Timestamp = Annotated[str, AfterValidator(_validate_timestamp)]
+Timestamp = Annotated[
+    str,
+    AfterValidator(_validate_timestamp),
+    WithJsonSchema({
+        "type": "string", "pattern": f"^{TIMESTAMP_PATTERN}$",
+        "examples": ["2025-01-01T00:02:00.123000+00:00"],
+    }),
+]
 
 
 class StrictModel(BaseModel):
@@ -79,7 +86,7 @@ class InitialAlert(StrictModel):
 class EvidenceNode(StrictModel):
     step_index: int = Field(ge=1)
     stage: NonEmptyStr
-    mitre_technique: NonEmptyStr | None = None
+    mitre_technique: Annotated[str, StringConstraints(pattern=r"^T[0-9]{4}(\.[0-9]{3})?$")] | None = None
     timestamp: Timestamp
     host: NonEmptyStr
     description: NonEmptyStr

@@ -22,6 +22,7 @@ class Settings(BaseModel):
     model_name: str
     disable_thinking: bool = False
     finalize_thinking: bool = False
+    stream_completions: bool = True
     request_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     log_path: Path
     sigma_rules_path: Path
@@ -38,6 +39,7 @@ class Settings(BaseModel):
             model_name=os.getenv("MODEL_NAME", "").strip(),
             disable_thinking=os.getenv("DISABLE_THINKING", "").strip().lower() in {"1", "true", "yes", "on"},
             finalize_thinking=os.getenv("FINALIZE_THINKING", "").strip().lower() in {"1", "true", "yes", "on"},
+            stream_completions=os.getenv("STREAM_COMPLETIONS", "true").strip().lower() in {"1", "true", "yes", "on"},
             request_timeout=float(os.getenv("REQUEST_TIMEOUT", "120.0")),
             log_path=PROJECT_ROOT / os.getenv("LOG_PATH", "data/logs"),
             sigma_rules_path=PROJECT_ROOT / os.getenv("SIGMA_RULES_PATH", "data/sigma_rules"),

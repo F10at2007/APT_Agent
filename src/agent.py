@@ -6,10 +6,11 @@ import json
 import re
 from datetime import datetime, timedelta
 from time import perf_counter, sleep
-from typing import cast
+from typing import Iterable, cast
 
+import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
-from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageParam
+from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage, ChatCompletionMessageParam
 from pydantic import ValidationError
 
 from .config import DEFAULT_QUERY_LIMIT, Settings
@@ -22,6 +23,59 @@ TOOL_TEXT_LIMIT = 2000
 MAX_REQUEST_RETRIES = 2
 SAME_HOST_SKEW = timedelta(seconds=5)
 JSON_FENCE = re.compile(r"\A\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\Z", re.IGNORECASE | re.DOTALL)
+
+
+class IncompleteStreamError(Exception):
+    """The connection ended before the provider marked the choice complete."""
+
+
+def _collect_stream(stream: Iterable[ChatCompletionChunk]) -> tuple[ChatCompletion, int]:
+    content: list[str] = []
+    reasoning: list[str] = []
+    calls: dict[int, dict] = {}
+    first = usage = finish_reason = None
+    count = 0
+    try:
+        for chunk in stream:
+            count += 1
+            if first is None:
+                first = chunk
+            if chunk.usage is not None:
+                usage = chunk.usage
+            for choice in chunk.choices:
+                if choice.index != 0:
+                    continue
+                finish_reason = choice.finish_reason or finish_reason
+                delta = choice.delta
+                if delta is None:
+                    continue
+                if delta.content is not None:
+                    content.append(delta.content)
+                fragment = getattr(delta, "reasoning_content", None)
+                if fragment is not None:
+                    reasoning.append(fragment)
+                for part in delta.tool_calls or []:
+                    call = calls.setdefault(part.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    call["id"] += part.id or ""
+                    if part.type is not None:
+                        call["type"] = part.type
+                    if part.function is not None:
+                        call["function"]["name"] += part.function.name or ""
+                        call["function"]["arguments"] += part.function.arguments or ""
+    finally:
+        if close := getattr(stream, "close", None):
+            close()
+    if first is None or finish_reason is None:
+        raise IncompleteStreamError("model stream ended before a finish reason was received")
+    message = ChatCompletionMessage.model_validate({
+        "role": "assistant", "content": "".join(content) if content else None,
+        "reasoning_content": "".join(reasoning) if reasoning else None,
+        "tool_calls": [calls[index] for index in sorted(calls)] or None,
+    })
+    return ChatCompletion.model_validate({
+        "id": first.id, "created": first.created, "model": first.model, "object": "chat.completion",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}], "usage": usage,
+    }), count
 
 
 def _assistant_turn(message: ChatCompletionMessage) -> ChatCompletionMessageParam:
@@ -60,11 +114,13 @@ class APTHunterAgent:
         self._tool_trace: list[dict[str, object]] = []
         self._model_trace: list[dict[str, object]] = []
         self._validation_retries: list[str] = []
+        self._stream_usage_supported = True
 
     def run(self, alert: InitialAlert) -> AttackChainReport:
         self._tool_trace = []
         self._model_trace = []
         self._validation_retries = []
+        self._stream_usage_supported = True
         self.trace = {
             "model": self.settings.model_name,
             "initial_alert": alert.model_dump(mode="json"),
@@ -129,33 +185,59 @@ class APTHunterAgent:
         if self.settings.disable_thinking:
             thinking = "enabled" if phase == "finalize" and self.settings.finalize_thinking else "disabled"
             kwargs["extra_body"] = {"thinking": {"type": thinking}}
-        for attempt in range(MAX_REQUEST_RETRIES + 1):
+        if self.settings.stream_completions:
+            kwargs["stream"] = True
+            if self._stream_usage_supported:
+                kwargs["stream_options"] = {"include_usage": True}
+        attempt = retries = 0
+        while True:
+            attempt += 1
             started = perf_counter()
-            entry = {"phase": phase, "step": step, "attempt": attempt + 1}
+            entry = {"phase": phase, "step": step, "attempt": attempt, "stream_requested": bool(kwargs.get("stream"))}
             try:
                 completion = client.chat.completions.create(
                     model=self.settings.model_name, messages=messages, **kwargs
                 )
-            except APIError as exc:
+                chunks = 0
+                if not hasattr(completion, "choices"):
+                    completion, chunks = _collect_stream(completion)
+            except (APIError, httpx.TransportError, IncompleteStreamError) as exc:
                 status = exc.status_code if isinstance(exc, APIStatusError) else None
-                self._model_trace.append({
+                failure = {
                     **entry, "duration_ms": round((perf_counter() - started) * 1000, 3),
                     "error_type": type(exc).__name__, "status": status,
-                })
-                transient = isinstance(exc, APIConnectionError) or (
+                }
+                self._model_trace.append(failure)
+                if getattr(exc, "code", None) in {"context_length_exceeded", "max_context_length_exceeded"}:
+                    failure["context_limit"] = True
+                    raise
+                if "stream_options" in kwargs and status in {400, 422} and (
+                    re.search(r"stream[_ -]?options|include[_ -]?usage", str(exc), re.IGNORECASE)
+                    or "response_format" not in kwargs
+                ):
+                    failure["fallback"] = "stream_options_unsupported"
+                    self._stream_usage_supported = False
+                    del kwargs["stream_options"]
+                    print(f"[Fallback] {phase} HTTP {status}，移除 stream_options 后重试", flush=True)
+                    continue
+                transient = isinstance(exc, (APIConnectionError, httpx.TransportError, IncompleteStreamError)) or (
                     status is not None and (status in {408, 429} or status >= 500)
                 )
-                if not transient or attempt == MAX_REQUEST_RETRIES:
+                if not transient or retries == MAX_REQUEST_RETRIES:
                     raise
-                sleep(0.5 * 2 ** attempt)
+                delay = 0.5 * 2 ** retries
+                print(f"[Retry] {phase} 第 {attempt} 次失败（{type(exc).__name__}），{delay}s 后重试", flush=True)
+                retries += 1
+                sleep(delay)
             else:
                 usage = getattr(completion, "usage", None)
                 self._model_trace.append({
                     **entry, "duration_ms": round((perf_counter() - started) * 1000, 3),
+                    "stream_chunks": chunks,
+                    "finish_reason": getattr(completion.choices[0], "finish_reason", None),
                     "usage": usage.model_dump(mode="json", exclude_none=True) if usage is not None else None,
                 })
                 return completion
-        raise AssertionError("request retry loop exhausted")
 
     def _record_tool(
         self, step: int, name: str, arguments: dict[str, object] | None, count: int, started: float,
@@ -248,14 +330,16 @@ class APTHunterAgent:
         messages.append({"role": "user", "content": FINAL_REPORT_PROMPT})
         json_mode = True
         for attempt in range(2):
+            print(f"[Finalize] 生成结构化报告（尝试 {attempt + 1}/2）...", flush=True)
             options = {"response_format": {"type": "json_object"}} if json_mode else {}
             try:
                 result = self._complete(client, messages, "finalize", attempt + 1, **options)
             except APIStatusError as exc:
-                if not json_mode or exc.status_code not in {400, 422}:
+                if not json_mode or exc.status_code not in {400, 422} or self._model_trace[-1].get("context_limit"):
                     raise
                 json_mode = False
                 self._model_trace[-1]["fallback"] = "json_mode_unsupported"
+                print(f"[Fallback] finalize HTTP {exc.status_code}，关闭 json_mode 后重试", flush=True)
                 result = self._complete(client, messages, "finalize", attempt + 1)
             message = result.choices[0].message
             content = (message.content or "").strip()
@@ -271,6 +355,7 @@ class APTHunterAgent:
                 return report
             if attempt == 0:
                 self._validation_retries.append(problem)
+                print(f"[Retry] finalize 报告校验失败，生成修正版。原因：{problem}", flush=True)
                 messages.append(_assistant_turn(message))
                 messages.append(
                     {"role": "user", "content": f"报告校验失败，请修正后仅返回 JSON。错误：{problem}"}

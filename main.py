@@ -12,9 +12,10 @@ from string import punctuation
 from pathlib import Path
 
 import duckdb
+import httpx
 from openai import APIError, APIStatusError
 
-from src.agent import APTHunterAgent
+from src.agent import APTHunterAgent, IncompleteStreamError
 from src.config import Settings
 from src.log_engine import LogEngine
 from src.schema import AttackChainReport, InitialAlert
@@ -130,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         report_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
         trace_path.write_text(json.dumps(agent.trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"报告已生成：{args.output.resolve()}")
-    except APIError as exc:
+    except (APIError, httpx.TransportError, IncompleteStreamError) as exc:
         status = f" (HTTP {exc.status_code})" if isinstance(exc, APIStatusError) else ""
         print(f"Model request failed: {type(exc).__name__}{status}", file=sys.stderr)
         return 1

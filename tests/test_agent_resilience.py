@@ -1,15 +1,16 @@
 import json
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 from openai import APIConnectionError, BadRequestError, RateLimitError
+from openai.types.chat import ChatCompletionChunk
 
 from support import completion, node, record, report_data, settings, write_logs
-from src.agent import APTHunterAgent
+from src.agent import APTHunterAgent, _assistant_turn
 from src.log_engine import LogEngine
-from src.schema import AttackChainReport, LogRecord
+from src.schema import AttackChainReport, EvidenceNode, LogRecord
 
 
 class AgentResilienceTests(unittest.TestCase):
@@ -25,6 +26,87 @@ class AgentResilienceTests(unittest.TestCase):
         engine = self.enterContext(LogEngine(write_logs(directory, self.rows)))
         self.agent = APTHunterAgent(engine, settings(directory))
 
+    def test_stream_aggregates_interleaved_tool_calls_and_terminal_usage(self):
+        def chunk(delta, finish=None):
+            return ChatCompletionChunk.model_validate({
+                "id": "stream", "created": 0, "model": "offline", "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}] if delta is not None else [],
+                "usage": None if delta is not None else {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+
+        client = Mock()
+        client.chat.completions.create.return_value = iter([
+            chunk({"content": "first ", "reasoning_content": "look ", "tool_calls": [
+                {"index": 1, "id": "call_b", "type": "function", "function": {"name": "summarize_logs", "arguments": "{"}},
+                {"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_log_", "arguments": "{"}},
+            ]}),
+            chunk({"content": "second", "reasoning_content": "here", "tool_calls": [
+                {"index": 0, "function": {"name": "by_id", "arguments": '"log_id":"creation"}'}},
+                {"index": 1, "function": {"arguments": "}"}},
+            ]}),
+            chunk({}, "tool_calls"),
+            chunk(None),
+        ])
+        response = self.agent._complete(client, [], "investigate", 1)
+        turn = _assistant_turn(response.choices[0].message)
+        self.assertEqual(turn["content"], "first second")
+        self.assertEqual(turn["reasoning_content"], "look here")
+        calls = turn["tool_calls"]
+        self.assertEqual([call["id"] for call in calls], ["call_a", "call_b"])
+        self.assertEqual(calls[0]["function"], {"name": "get_log_by_id", "arguments": '{"log_id":"creation"}'})
+        self.assertEqual(calls[1]["function"]["arguments"], "{}")
+        self.assertEqual(response.usage.total_tokens, 15)
+        self.assertEqual(self.agent._model_trace[-1]["stream_chunks"], 4)
+
+    def test_stream_options_fallback_keeps_stream_and_json_mode(self):
+        client = Mock()
+        request = httpx.Request("POST", "https://example.invalid")
+        unsupported = BadRequestError(
+            "stream_options not supported", response=httpx.Response(400, request=request), body=None,
+        )
+        client.chat.completions.create.side_effect = [unsupported, completion("ok"), completion("ok")]
+        with patch("builtins.print") as output:
+            for step in (1, 2):
+                self.agent._complete(client, [], "finalize", step, response_format={"type": "json_object"})
+        first, second, third = [call.kwargs for call in client.chat.completions.create.call_args_list]
+        self.assertEqual(first["stream_options"], {"include_usage": True})
+        for request_options in (second, third):
+            self.assertTrue(request_options["stream"])
+            self.assertNotIn("stream_options", request_options)
+            self.assertEqual(request_options["response_format"], {"type": "json_object"})
+        self.assertEqual(self.agent._model_trace[0]["fallback"], "stream_options_unsupported")
+        self.assertIn("stream_options", output.call_args.args[0])
+
+    def test_mid_stream_timeout_retries_and_closes_partial_response(self):
+        def interrupted():
+            raise httpx.ReadTimeout("no data")
+            yield
+
+        stream = MagicMock(spec=["__iter__", "close"])
+        stream.__iter__.return_value = interrupted()
+        client = Mock()
+        client.chat.completions.create.side_effect = [stream, completion("complete")]
+        with patch("src.agent.sleep"), patch("builtins.print") as output:
+            response = self.agent._complete(client, [], "finalize", 1)
+        stream.close.assert_called_once_with()
+        self.assertIn("[Retry] finalize", output.call_args.args[0])
+        self.assertIn("ReadTimeout", output.call_args.args[0])
+        self.assertEqual(response.choices[0].message.content, "complete")
+
+    def test_mitre_technique_format(self):
+        for value in (None, "T1003", "T1003.001"):
+            with self.subTest(value=value):
+                self.assertEqual(EvidenceNode.model_validate(node(self.rows[0], mitre_technique=value)).mitre_technique, value)
+        for value in ("T123", "T12345", "T1003.01", "T1003.0001", "t1003", "T1003\n", "unknown"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                EvidenceNode.model_validate(node(self.rows[0], mitre_technique=value))
+
+    def test_report_schema_exposes_full_timestamp_format_to_model(self):
+        timestamp = AttackChainReport.model_json_schema()["$defs"]["EvidenceNode"]["properties"]["timestamp"]
+        example = timestamp["examples"][0]
+        self.assertRegex(example, timestamp["pattern"])
+        self.assertNotRegex(example.split("T", 1)[1], timestamp["pattern"])
+
     def test_fenced_json_format_fallback_and_evidence_retry(self):
         client = Mock()
         request = httpx.Request("POST", "https://example.invalid")
@@ -38,7 +120,13 @@ class AgentResilienceTests(unittest.TestCase):
             completion("\x60\x60\x60json\r\n" + json.dumps(valid) + "\r\n\x60\x60\x60"),
         ]
         messages = []
-        report = self.agent._finalize(client, messages, self.evidence)
+        with patch("builtins.print") as output:
+            report = self.agent._finalize(client, messages, self.evidence)
+        progress = [call.args[0] for call in output.call_args_list]
+        self.assertTrue(progress[0].startswith("[Finalize]"))
+        self.assertIn("json_mode", progress[1])
+        self.assertIn("log_id", progress[2])
+        self.assertIn("2/2", progress[3])
         self.assertEqual(report.timeline[0].supporting_log_ids, ["creation"])
         self.assertEqual(len(self.agent._validation_retries), 1)
         first, second, third = client.chat.completions.create.call_args_list
