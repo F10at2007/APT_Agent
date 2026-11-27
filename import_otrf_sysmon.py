@@ -112,6 +112,7 @@ def _convert(source: TextIO, member: str, output: TextIO, *, sysmon_only: bool =
                 pipe_name=_optional_text(entry.get("PipeName")),
                 query_name=_optional_text(entry.get("QueryName")),
                 target_filename=_optional_text(entry.get("TargetFilename") or entry.get("RelativeTargetName")),
+                protocol=_optional_text(entry.get("Protocol")),
                 raw_msg=line.rstrip("\r\n"),
             )
         except (TypeError, ValueError, OverflowError) as exc:

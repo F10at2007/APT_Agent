@@ -151,6 +151,27 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _baseline_alerts(engine: LogEngine, existing: list[InitialAlert], limit: int) -> list[InitialAlert]:
+    groups = engine.profile_baselines(limit=min(limit, engine.max_query_limit))
+    known = {alert.matched_log_id for alert in existing}
+    reasons: dict[str, str] = {}
+    for group, reason in (
+        ("failed_then_successful_logons", "同主机同源登录失败后短时间内成功"),
+        ("unusual_execution_paths", "非常规可执行文件路径"),
+        ("rare_external_destinations", "低频外连目的地址和端口"),
+        ("rare_processes", "低频父子进程组合"),
+    ):
+        for item in groups[group]:
+            log_id = item["log_id"]
+            if isinstance(log_id, str) and log_id not in known:
+                reasons.setdefault(log_id, reason)
+    return [
+        InitialAlert(rule_name="Baseline Anomaly Triage", severity="low", matched_log_id=row["log_id"],
+                     host=row["host"], timestamp=row["timestamp"], summary=reasons[row["log_id"]])
+        for row in engine.get_logs_by_ids(list(reasons)[:limit])
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="从本地 JSONL 证据生成 APT 日志溯源报告")
     parser.add_argument("--log-path", type=Path, help="JSONL 文件或日志目录")
@@ -160,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     alert_mode.add_argument("--all-alerts", action="store_true", help="按候选簇调查扫描命中的告警")
     parser.add_argument("--max-incidents", type=_positive_int, default=5, help="最多调查的候选簇数，默认 5")
     parser.add_argument("--alert-index", type=int, default=1, help="自动扫描命中序号，从 1 开始")
+    parser.add_argument("--hunt-anomalies", action="store_true", help="在 Sigma 告警后追加基线异常候选")
     parser.add_argument("--output", type=Path, default=Path("report.md"), help="Markdown 报告路径")
     parser.add_argument("--trace-output", type=Path, help="Override the default .trace.json path")
     parser.add_argument("--no-env-file", action="store_true", help="Only use process environment settings")
@@ -183,8 +205,10 @@ def main(argv: list[str] | None = None) -> int:
                 alerts = SigmaScanner(
                     args.rules_path or settings.sigma_rules_path, alert_limit=settings.sigma_alert_limit,
                 ).scan(engine)
+                if args.hunt_anomalies or not alerts:
+                    alerts.extend(_baseline_alerts(engine, alerts, settings.sigma_alert_limit))
                 if not alerts:
-                    print("没有匹配的 Sigma 告警。可用 --alert 指定手动告警。")
+                    print("没有匹配的 Sigma 告警或基线异常候选。可用 --alert 指定手动告警。")
                     return 0
                 if not args.all_alerts:
                     if not 1 <= args.alert_index <= len(alerts):

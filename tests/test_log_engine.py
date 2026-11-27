@@ -14,6 +14,39 @@ class LogEngineTests(unittest.TestCase):
     def engine(self, rows, **kwargs):
         return self.enterContext(LogEngine(write_logs(self.directory, rows), **kwargs))
 
+    def test_structured_filters_and_pagination(self):
+        base = dict(channel="zeek/dns", host="sensor", user="reader", process_name="tool.exe",
+                    parent_process="services.exe", src_ip="10.0.0.1", dst_ip="10.0.0.2",
+                    src_port="22222", dst_port="53", network_uid="C1",
+                    target_filename="file", pipe_name="pipe", query_name="example.test")
+        engine = self.engine([record("a", event_id="dns", **base), record("b", event_id="conn", **base),
+                              record("c", event_id="dns", **(base | {"src_port": "22223"}))])
+        matches = engine.query_logs(**base, event_ids=["dns", "conn"], exclude_event_ids=["conn"],
+                                    start_time="2025-01-01T00:02:00Z", end_time="2025-01-01T00:02:00Z")
+        self.assertEqual([row["log_id"] for row in matches], ["a"])
+        self.assertEqual(engine.query_logs(**base, offset=1, limit=1)[0]["log_id"], "b")
+        self.assertEqual(engine.query_logs(channel="' OR TRUE --"), [])
+        self.assertEqual(engine.query_logs(event_ids=[]), [])
+
+    def test_baseline_counts_paths_destinations_and_temporal_logons(self):
+        routine = [record(f"routine{i}", event_id="1", process_name="inventory.exe",
+                          parent_process="services.exe", image=r"C:\Windows\inventory.exe") for i in range(5)]
+        uncommon = record("uncommon", event_id="1", process_name="odd.exe", parent_process="explorer.exe",
+                          image=r"C:\Users\person\Temp\odd.exe", dst_ip="1.1.1.1", dst_port="443")
+        login = dict(channel="Security", src_ip="10.0.0.2")
+        engine = self.engine([
+            *routine, uncommon, record("fail", event_id="4625", **login),
+            record("success", "2025-01-01T00:03:00Z", event_id="4624", **login),
+            record("late", "2025-01-01T00:08:00Z", event_id="4624", **login),
+            record("different-host", "2025-01-01T00:03:00Z", event_id="4624", host="host-b", **login),
+        ])
+        groups = engine.profile_baselines(host="host-a", limit=5)
+        self.assertEqual(groups["frequent_processes"][0]["count"], 5)
+        for group in ("rare_processes", "unusual_execution_paths", "rare_external_destinations"):
+            self.assertEqual([row["log_id"] for row in groups[group]], ["uncommon"])
+        events = groups["failed_then_successful_logons"]
+        self.assertEqual([(row["failure_log_id"], row["log_id"]) for row in events], [("fail", "success")])
+
     def test_legacy_records_and_timestamp_offsets(self):
         engine = self.engine([record("legacy", "2025-01-01T08:02+08:00")])
         row = LogRecord.model_validate(engine.get_log_by_id("legacy")[0])

@@ -7,7 +7,7 @@ from typing import Literal
 from openai.types.chat import ChatCompletionToolParam
 from pydantic import Field
 
-from .log_engine import MAX_QUERY_LIMIT, LogEngine, LogRow
+from .log_engine import MAX_QUERY_LIMIT, LogEngine, LogGroups, LogRow
 from .schema import NonEmptyStr, StrictModel, Timestamp
 
 
@@ -44,6 +44,42 @@ class SearchArguments(RangeArguments):
     offset: int = Field(default=0, ge=0)
 
 
+class FlowArguments(StrictModel):
+    src_ip: NonEmptyStr | None = None
+    dst_ip: NonEmptyStr | None = None
+    src_port: NonEmptyStr | None = None
+    dst_port: NonEmptyStr | None = None
+    protocol: Literal["tcp", "udp", "icmp"] | None = None
+    network_uid: NonEmptyStr | None = None
+    center_time: Timestamp | None = None
+    window_minutes: int = Field(default=5, ge=0, le=1440)
+    offset: int = Field(default=0, ge=0)
+    limit: int | None = Field(default=None, ge=1, le=MAX_QUERY_LIMIT)
+
+
+class StructuredQueryArguments(RangeArguments):
+    channel: NonEmptyStr | None = None
+    user: NonEmptyStr | None = None
+    process_name: NonEmptyStr | None = None
+    parent_process: NonEmptyStr | None = None
+    src_ip: NonEmptyStr | None = None
+    dst_ip: NonEmptyStr | None = None
+    src_port: NonEmptyStr | None = None
+    dst_port: NonEmptyStr | None = None
+    network_uid: NonEmptyStr | None = None
+    target_filename: NonEmptyStr | None = None
+    pipe_name: NonEmptyStr | None = None
+    query_name: NonEmptyStr | None = None
+    offset: int = Field(default=0, ge=0)
+
+
+class BaselineArguments(StrictModel):
+    host: NonEmptyStr | None = None
+    start_time: Timestamp | None = None
+    end_time: Timestamp | None = None
+    limit: int | None = Field(default=None, ge=1, le=MAX_QUERY_LIMIT)
+
+
 class LogIdArguments(StrictModel):
     log_id: NonEmptyStr
 
@@ -53,7 +89,6 @@ class BatchLogIdArguments(StrictModel):
 
 
 RAW_LOG_TOOLS = frozenset({"get_log_by_id", "get_logs_by_ids"})
-Summary = dict[str, list[dict[str, str | int | None]]]
 QUERY_SIZE_GUIDANCE = (
     "Use a limit of 20–30 by default. Unless needed, exclude noisy Sysmon IDs 7, 10, 12 and 13 "
     "with exclude_event_ids."
@@ -72,6 +107,16 @@ TOOL_DEFINITIONS: dict[str, tuple[type[StrictModel], str]] = {
         + QUERY_SIZE_GUIDANCE,
     ),
     "search_entity_across_hosts": (SearchArguments, "Find a literal keyword with optional host, time and event filters."),
+    "query_logs": (StructuredQueryArguments, "Find log records using exact structured filters. Ports are strings."),
+    "correlate_network_flow": (
+        FlowArguments, "Find related Sysmon, Security and Zeek logs in either direction by Zeek UID or IP pair. "
+        "Use a center time for IP-pair lookups and provide known ports to narrow the matches.",
+    ),
+    "profile_baselines": (
+        BaselineArguments, "Group common and rare executions and destinations, unusual execution paths, and "
+        "same-source failed-then-successful logons. Counts and sample IDs are leads. "
+        "Fetch the records by ID to inspect and cite them.",
+    ),
     "get_log_by_id": (LogIdArguments, "Retrieve raw text for one exact log_id."),
     "get_logs_by_ids": (BatchLogIdArguments, "Retrieve raw text for a batch of exact log IDs."),
 }
@@ -93,7 +138,7 @@ class LogTools:
     def __init__(self, log_engine: LogEngine) -> None:
         self.log_engine = log_engine
 
-    def execute_tool(self, name: str, arguments: dict[str, object]) -> list[LogRow] | Summary:
+    def execute_tool(self, name: str, arguments: dict[str, object]) -> list[LogRow] | LogGroups:
         if name not in TOOL_DEFINITIONS:
             raise ValueError(f"unknown tool: {name}")
         arguments_model, _ = TOOL_DEFINITIONS[name]

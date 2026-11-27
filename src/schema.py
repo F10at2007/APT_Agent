@@ -73,6 +73,8 @@ class LogRecord(StrictModel):
     pipe_name: str | None = None
     query_name: str | None = None
     target_filename: str | None = None
+    network_uid: str | None = None
+    protocol: str | None = None
     raw_msg: str
 
 

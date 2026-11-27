@@ -11,6 +11,23 @@ from src.schema import AttackChainReport, MultiIncidentReport
 
 
 class RenderTests(unittest.TestCase):
+    def test_no_sigma_match_promotes_baseline_candidate_to_investigation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            row = record("rare", event_id="1", process_name="task.exe", parent_process="services.exe")
+            logs = write_logs(directory, [row])
+            output = Path(directory) / "report.md"
+            client = Mock()
+            benign = report_data([]) | {"verdict": "benign"}
+            client.chat.completions.create.side_effect = [completion(), completion(json.dumps(benign))]
+            with patch("main.Settings.load", return_value=settings(directory)), patch(
+                "main.APTHunterAgent", side_effect=lambda engine, config: APTHunterAgent(engine, config, client)
+            ):
+                self.assertEqual(main.main(["--no-env-file", "--log-path", str(logs), "--output", str(output)]), 0)
+            trace = json.loads(output.with_suffix(".trace.json").read_text(encoding="utf-8"))
+            self.assertEqual(trace["initial_alert"]["rule_name"], "Baseline Anomaly Triage")
+            self.assertEqual(trace["initial_alert"]["matched_log_id"], "rare")
+            self.assertEqual(trace["report"]["verdict"], "benign")
+
     def test_multi_report_preserves_paragraphs_and_counts_distinct_rules(self):
         row = record("ref")
         alerts = [

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from types import TracebackType
@@ -16,6 +17,7 @@ from .schema import TIMESTAMP_PATTERN, LogRecord, parse_timestamp
 
 LOG_FIELDS = tuple(LogRecord.model_fields)
 LogRow = dict[str, str | None]
+LogGroups = dict[str, list[dict[str, str | int | None]]]
 SQLValue = str | int | None
 QueryParam = SQLValue | datetime | list[str]
 Direction = Literal["before", "after", "around"]
@@ -33,6 +35,20 @@ EVENT_TIME = r"""TRY_CAST(
             THEN '' ELSE '+00:00' END
     AS TIMESTAMPTZ
 )"""
+FLOW_CHANNELS = """(
+    (lower(channel) = 'microsoft-windows-sysmon/operational' AND event_id IN ('3', '22'))
+    OR (lower(channel) = 'security' AND event_id IN ('4624', '5140', '5145'))
+    OR lower(channel) IN ('zeek/conn', 'zeek/dns', 'zeek/http', 'zeek/dce_rpc',
+                          'zeek/smb_mapping', 'zeek/smb_files', 'zeek/kerberos', 'zeek/ssl', 'zeek/files')
+)"""
+
+
+def _is_external_ip(value: str) -> bool:
+    try:
+        ip = ip_address(value)
+        return ip.is_global and not ip.is_multicast
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -56,6 +72,7 @@ class LogEngine:
             self._connection.execute(f"CREATE TABLE logs ({columns}, event_time TIMESTAMPTZ)")
             if files:
                 self._load_files(files)
+            self._connection.create_function("is_external_ip", _is_external_ip)
             self.record_count = self._connection.sql("SELECT count(*) FROM logs").fetchall()[0][0]
         except Exception:
             self.close()
@@ -195,6 +212,157 @@ class LogEngine:
         )
         after = self._query(f"{base} AND event_time >= ?", [*params, center], size - size // 2, offset)
         return list(reversed(before)) + after
+
+    def query_logs(
+        self, *, channel: str | None = None, host: str | None = None, user: str | None = None,
+        process_name: str | None = None, parent_process: str | None = None,
+        src_ip: str | None = None, dst_ip: str | None = None,
+        src_port: str | None = None, dst_port: str | None = None, network_uid: str | None = None,
+        target_filename: str | None = None, pipe_name: str | None = None, query_name: str | None = None,
+        event_ids: list[str] | None = None, exclude_event_ids: list[str] | None = None,
+        start_time: str | None = None, end_time: str | None = None, offset: int = 0, limit: int | None = None,
+    ) -> list[LogRow]:
+        conditions, params = self._filters(host, start_time, end_time, event_ids, exclude_event_ids)
+        for field, value in (
+            ("channel", channel), ("user", user), ("process_name", process_name), ("parent_process", parent_process),
+            ("src_ip", src_ip), ("dst_ip", dst_ip), ("src_port", src_port), ("dst_port", dst_port),
+            ("network_uid", network_uid), ("target_filename", target_filename),
+            ("pipe_name", pipe_name), ("query_name", query_name),
+        ):
+            if value is not None:
+                conditions.append(f'"{field}" = ?')
+                params.append(value)
+        return self._query(" AND ".join(conditions) or "TRUE", params, self._page_limit(limit, offset), offset)
+
+    def correlate_network_flow(
+        self, *, src_ip: str | None = None, dst_ip: str | None = None,
+        network_uid: str | None = None, src_port: str | None = None, dst_port: str | None = None,
+        protocol: str | None = None, center_time: str | None = None, window_minutes: int = 5,
+        offset: int = 0, limit: int | None = None,
+    ) -> list[LogRow]:
+        if not network_uid and not (src_ip and dst_ip):
+            raise ValueError("provide network_uid or both src_ip and dst_ip")
+        if network_uid and (src_ip or dst_ip):
+            raise ValueError("provide network_uid or an IP pair, using one selector at a time")
+        if not 0 <= window_minutes <= 1440:
+            raise ValueError("window_minutes must be between 0 and 1440")
+        size = self._page_limit(limit, offset)
+        center = parse_timestamp(center_time) if center_time else None
+        radius = timedelta(minutes=window_minutes)
+        conditions, params = self._filters(
+            start_time=(center - radius).isoformat() if center else None,
+            end_time=(center + radius).isoformat() if center else None,
+        )
+        where = " AND ".join([FLOW_CHANNELS, *conditions])
+        # UID anchors retain their own time even when the caller has no center.
+        # Only expand across channels when both endpoint addresses match.
+        if network_uid:
+            seeds = """SELECT item.src_ip, item.dst_ip,
+                              coalesce(item.src_port, conn.src_port) AS src_port,
+                              coalesce(item.dst_port, conn.dst_port) AS dst_port,
+                              coalesce(conn.protocol, item.protocol) AS protocol,
+                              item.query_name, item.event_time, item.log_id
+                       FROM candidates AS item LEFT JOIN candidates AS conn
+                         ON item.network_uid = conn.network_uid AND conn.channel = 'zeek/conn'
+                        AND item.src_ip = conn.src_ip AND item.dst_ip = conn.dst_ip
+                        AND (item.src_port IS NULL OR item.src_port = conn.src_port)
+                        AND (item.dst_port IS NULL OR item.dst_port = conn.dst_port)
+                       WHERE item.network_uid = ?
+                       AND (? IS NULL OR coalesce(item.src_port, conn.src_port) = ?)
+                       AND (? IS NULL OR coalesce(item.dst_port, conn.dst_port) = ?)
+                       AND (? IS NULL OR lower(coalesce(conn.protocol, item.protocol)) = lower(?))"""
+            seed_params = [network_uid, src_port, src_port, dst_port, dst_port, protocol, protocol]
+        else:
+            seeds = """SELECT ?::VARCHAR AS src_ip, ?::VARCHAR AS dst_ip, ?::VARCHAR AS src_port,
+                              ?::VARCHAR AS dst_port, ?::VARCHAR AS protocol, NULL::VARCHAR AS query_name,
+                              NULL::TIMESTAMPTZ AS event_time, NULL::VARCHAR AS log_id"""
+            seed_params = [src_ip, dst_ip, src_port, dst_port, protocol]
+        directions = []
+        for source, target in (("src", "dst"), ("dst", "src")):
+            directions.append(f"""(
+                candidate.src_ip = seed.{source}_ip AND candidate.dst_ip = seed.{target}_ip
+                AND (seed.{source}_port IS NULL OR candidate.src_port = seed.{source}_port)
+                AND (seed.{target}_port IS NULL OR candidate.dst_port = seed.{target}_port)
+            )""")
+        endpoints = " OR ".join(directions)
+        cursor = self._connection.execute(
+            f"""WITH candidates AS (SELECT * FROM logs WHERE {where}), seeds AS ({seeds})
+                SELECT {SELECT_LOG_FIELDS} FROM candidates AS candidate
+                WHERE log_id IN (SELECT log_id FROM seeds) OR (
+                  (? IS NULL OR candidate.network_uid IS NULL OR candidate.network_uid = ?) AND EXISTS (
+                    SELECT 1 FROM seeds AS seed
+                    WHERE (seed.event_time IS NULL OR
+                           candidate.event_time BETWEEN seed.event_time - to_minutes(?)
+                                                    AND seed.event_time + to_minutes(?))
+                    AND (
+                        (({endpoints}) AND (
+                            lower(seed.protocol) NOT IN ('tcp', 'udp', 'icmp')
+                            OR seed.protocol IS NULL OR candidate.protocol IS NULL
+                            OR lower(candidate.protocol) NOT IN ('tcp', 'udp', 'icmp')
+                            OR lower(candidate.protocol) = lower(seed.protocol)
+                        ))
+                        OR (candidate.event_id = '22' AND lower(candidate.query_name) = lower(seed.query_name)
+                            AND (candidate.src_ip = seed.src_ip OR candidate.host = seed.src_ip))
+                        OR (lower(candidate.channel) = 'security' AND candidate.dst_ip IS NULL
+                            AND candidate.host = seed.dst_ip AND candidate.src_ip = seed.src_ip
+                            AND (seed.src_port IS NULL OR candidate.src_port = seed.src_port))
+                    )
+                  )
+                )
+                ORDER BY event_time, log_id LIMIT ? OFFSET ?""",
+            [*params, *seed_params, network_uid, network_uid, window_minutes, window_minutes, size, offset],
+        )
+        return [dict(zip(LOG_FIELDS, row)) for row in cursor.fetchall()]
+
+    def profile_baselines(
+        self, host: str | None = None, start_time: str | None = None,
+        end_time: str | None = None, *, limit: int | None = None,
+    ) -> LogGroups:
+        """Summarize observations in scope and surface candidates for triage."""
+        size = self._page_limit(limit)
+        conditions, params = self._filters(host, start_time, end_time)
+        scope = " AND ".join(conditions) or "TRUE"
+        process = """SELECT host, parent_process, process_name, count(*) AS n,
+                            first(log_id ORDER BY event_time, log_id) AS log_id
+                     FROM scoped
+                     WHERE event_id IN ('1', '4688') AND process_name <> '' AND parent_process <> ''
+                     GROUP BY host, parent_process, process_name"""
+        destination = """SELECT dst_ip, dst_port, count(DISTINCT coalesce(network_uid, log_id)) AS n,
+                                first(log_id ORDER BY event_time, log_id) AS log_id
+                         FROM scoped WHERE dst_ip <> '' AND dst_port <> ''
+                         GROUP BY dst_ip, dst_port"""
+        queries = {
+            "frequent_processes": f"SELECT * FROM ({process}) ORDER BY n DESC, host, parent_process, process_name",
+            "frequent_destinations": f"SELECT * FROM ({destination}) ORDER BY n DESC, dst_ip, dst_port",
+            "rare_processes": f"SELECT * FROM ({process}) WHERE n <= 2 ORDER BY n, host, parent_process, process_name",
+            "rare_external_destinations": f"""SELECT * FROM ({destination})
+                WHERE n <= 2 AND is_external_ip(dst_ip) ORDER BY n, dst_ip, dst_port""",
+            "unusual_execution_paths": r"""SELECT DISTINCT ON (host, lower(path)) host, path, log_id, "timestamp"
+                FROM (SELECT *, coalesce(nullif(image, ''), process_name) AS path FROM scoped
+                      WHERE event_id IN ('1', '4688'))
+                WHERE regexp_matches(replace(lower(path), chr(92), '/'), '/(users|programdata|temp|public|tmp)/')
+                ORDER BY host, lower(path), event_time, log_id""",
+            "failed_then_successful_logons": """SELECT success.host, success.src_ip, success."user",
+                       failure.log_id AS failure_log_id, success.log_id, success."timestamp"
+                FROM (SELECT * FROM scoped WHERE lower(channel) = 'security' AND event_id = '4624') AS success
+                ASOF JOIN (
+                    SELECT host, src_ip, event_time, min(log_id) AS log_id
+                    FROM scoped WHERE lower(channel) = 'security' AND event_id = '4625'
+                    GROUP BY host, src_ip, event_time
+                ) AS failure
+                ON success.host = failure.host AND success.src_ip = failure.src_ip
+                AND success.event_time > failure.event_time
+                WHERE success.src_ip NOT IN ('', '-') AND success.event_time <= failure.event_time + INTERVAL '5 minutes'
+                ORDER BY success.event_time, success.log_id""",
+        }
+        groups: LogGroups = {}
+        for name, query in queries.items():
+            cursor = self._connection.execute(
+                f"WITH scoped AS (SELECT * FROM logs WHERE {scope}) {query} LIMIT ?", [*params, size],
+            )
+            fields = [col[0] if col[0] != "n" else "count" for col in cursor.description]
+            groups[name] = [dict(zip(fields, row)) for row in cursor.fetchall()]
+        return groups
 
     def get_process_tree(
         self, host: str, process_name: str | None = None, limit: int | None = None,
