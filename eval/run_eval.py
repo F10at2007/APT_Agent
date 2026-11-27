@@ -159,7 +159,7 @@ def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace
     if missing_ids:
         issues.append(f"Unknown log IDs: {', '.join(sorted(missing_ids))}")
     try:
-        APTHunterAgent._verify_report(report, evidence)
+        APTHunterAgent._verify_report(report, evidence, require_tactics="verdict" in report.model_fields_set)
     except ValueError as exc:
         issues.append(str(exc))
 

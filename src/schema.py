@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, WithJsonSchema
 
+from .attack_taxonomy import TacticId
+
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 TIMESTAMP_PATTERN = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
@@ -93,6 +95,7 @@ class EvidenceNode(StrictModel):
     supporting_log_ids: list[NonEmptyStr] = Field(min_length=1)
     confidence: Literal["high", "medium", "low"]
     clock_skew_note: NonEmptyStr | None = None
+    tactic_id: Annotated[TacticId, Field(strict=False)] | None = None
 
 
 class AttackChainReport(StrictModel):
@@ -100,6 +103,8 @@ class AttackChainReport(StrictModel):
     affected_hosts: list[NonEmptyStr]
     timeline: list[EvidenceNode]
     unverified_hypotheses: list[NonEmptyStr]
+    verdict: Literal["malicious", "benign", "inconclusive"] = "malicious"
+    verdict_rationale: NonEmptyStr | None = None
 
 
 class FoldedAlert(StrictModel):
@@ -115,6 +120,11 @@ class IncidentReport(StrictModel):
     absorbed_alerts: list[FoldedAlert]
 
 
+class ClusterAssessment(StrictModel):
+    cluster_id: int = Field(ge=1)
+    report: AttackChainReport
+
+
 class MultiIncidentReport(StrictModel):
     total_raw_alerts: int = Field(ge=0)
     folded_alert_count: int = Field(ge=0)
@@ -124,3 +134,6 @@ class MultiIncidentReport(StrictModel):
     merged_count: int = Field(ge=0)
     truncated_cluster_count: int = Field(ge=0)
     incidents: list[IncidentReport]
+    benign_dismissed_count: int = Field(default=0, ge=0)
+    dismissed_clusters: list[ClusterAssessment] = Field(default_factory=list)
+    inconclusive_clusters: list[ClusterAssessment] = Field(default_factory=list)

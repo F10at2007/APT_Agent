@@ -31,7 +31,7 @@ def node(row, index=1, **overrides):
         "step_index": index, "stage": row.get("process_name", "observed"),
         "timestamp": row["timestamp"], "host": row["host"],
         "description": "Observed in the cited record.", "supporting_log_ids": [row["log_id"]],
-        "confidence": "high", **overrides,
+        "confidence": "high", "tactic_id": "TA0002", **overrides,
     }
 
 

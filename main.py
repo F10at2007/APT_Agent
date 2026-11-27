@@ -16,6 +16,7 @@ import httpx
 from openai import APIError, APIStatusError
 
 from src.agent import APTHunterAgent, IncompleteStreamError
+from src.attack_taxonomy import TACTIC_NAMES
 from src.config import Settings
 from src.log_engine import LogEngine
 from src.orchestrator import investigate_alerts
@@ -47,12 +48,16 @@ def _log_reference(value: str) -> str:
     return f"{delimiter} {value} {delimiter}"
 
 
+def _paragraphs(value: str) -> list[str]:
+    return [_text(paragraph) for paragraph in value.split("\n\n") if paragraph.strip()]
+
+
 def _report_lines(report: AttackChainReport, heading: str) -> list[str]:
     hosts = ", ".join(_text(host) for host in report.affected_hosts) or "暂无"
     lines = [
         f"{heading} 事件摘要",
         "",
-        _text(report.incident_summary),
+        *_summary_lines(report),
         "",
         f"{heading} 受影响主机",
         "",
@@ -72,6 +77,8 @@ def _report_lines(report: AttackChainReport, heading: str) -> list[str]:
                 f"- 时间 · {_text(node.timestamp)}",
                 f"- 主机 · {_text(node.host)}",
                 f"- MITRE 技术编号 · {_text(node.mitre_technique) if node.mitre_technique else '未知'}",
+                *([f"- ATT&CK 战术阶段 · {node.tactic_id.value} ({' / '.join(TACTIC_NAMES[node.tactic_id])})"]
+                  if node.tactic_id else []),
                 f"- 置信度 · {node.confidence}",
                 f"- 证据日志 ID · {log_ids}",
                 *([f"- 时钟偏差说明 · {_text(node.clock_skew_note)}"] if node.clock_skew_note else []),
@@ -88,6 +95,13 @@ def _report_lines(report: AttackChainReport, heading: str) -> list[str]:
     return lines
 
 
+def _summary_lines(report: AttackChainReport) -> list[str]:
+    paragraphs = ["\n\n".join(_paragraphs(report.incident_summary)), f"研判结论 · {report.verdict}"]
+    if report.verdict_rationale:
+        paragraphs.append("研判依据 · " + "\n\n".join(_paragraphs(report.verdict_rationale)))
+    return ["\n\n".join(paragraphs)]
+
+
 def render_report(report: AttackChainReport) -> str:
     return "\n".join(["# APT 日志溯源报告", "", *_report_lines(report, "##")]) + "\n"
 
@@ -99,19 +113,23 @@ def render_multi_report(batch: MultiIncidentReport) -> str:
         f"- 原始告警 · {batch.total_raw_alerts}，折叠后 · {batch.folded_alert_count}，候选簇 · {batch.cluster_count}",
         f"- 已调查 · {batch.investigated_count}，已覆盖跳过 · {batch.skipped_covered_count}，"
         f"已合并 · {batch.merged_count}，最终 Incident · {len(batch.incidents)}",
+        f"- 良性驳回 · {batch.benign_dismissed_count}，待定 · {len(batch.inconclusive_clusters)}",
     ]
     if batch.truncated_cluster_count:
         lines.append(f"- **调查上限截断 · {batch.truncated_cluster_count} 个候选簇未调查**")
     lines.extend(["", "## Incident 索引", ""])
+    titles = {}
     for incident in batch.incidents:
         number = incident.incident_id
-        title = _text(incident.trigger_alerts[0].alert.rule_name)
+        rules = list(dict.fromkeys(item.alert.rule_name for item in incident.trigger_alerts))
+        title = _text(rules[0]) + (f" 等 {len(rules)} 类规则" if len(rules) > 1 else "")
+        titles[number] = title
         lines.append(f"- [Incident {number}](#incident-{number}) · {title}")
     if not batch.incidents:
         lines.append("暂无。")
     for incident in batch.incidents:
         number = incident.incident_id
-        title = _text(incident.trigger_alerts[0].alert.rule_name)
+        title = titles[number]
         lines.extend(["", f'<a id="incident-{number}"></a>', "", f"## Incident {number}：{title}", ""])
         for label, alerts in (("触发", incident.trigger_alerts), ("吸收", incident.absorbed_alerts)):
             duplicates = sum(item.duplicate_count for item in alerts)
@@ -121,6 +139,8 @@ def render_multi_report(batch: MultiIncidentReport) -> str:
                 lines.append(f"  - {_text(alert.rule_name)} · {_text(alert.host)} · "
                              f"{_log_reference(alert.matched_log_id)} · 折叠 {item.duplicate_count} 条")
         lines.extend(["", *_report_lines(incident.report, "###")])
+    for assessment in [*batch.dismissed_clusters, *batch.inconclusive_clusters]:
+        lines.extend(["", f"## 候选簇 {assessment.cluster_id}", "", *_summary_lines(assessment.report)])
     return "\n".join(lines) + "\n"
 
 

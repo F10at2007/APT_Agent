@@ -71,6 +71,7 @@ class EvalTests(unittest.TestCase):
 
     def test_valid_extra_mitre_is_informational(self):
         self.report["timeline"][1]["mitre_technique"] = "T1021.002"
+        self.report["timeline"][1]["tactic_id"] = "TA0008"
         score = self.score()
         self.assertEqual(score.issues, [])
         self.assertEqual(score.extra_mitre, ["T1021.002"])

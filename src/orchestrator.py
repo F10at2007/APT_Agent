@@ -13,7 +13,7 @@ from ipaddress import ip_address
 from .agent import APTHunterAgent, SAME_HOST_SKEW
 from .log_engine import LogEngine
 from .schema import (
-    AttackChainReport, EvidenceNode, FoldedAlert, IncidentReport, InitialAlert, LogRecord,
+    AttackChainReport, ClusterAssessment, EvidenceNode, FoldedAlert, IncidentReport, InitialAlert, LogRecord,
     MultiIncidentReport, parse_timestamp,
 )
 
@@ -255,10 +255,13 @@ def _merge_nodes(
     for groups in buckets.values():
         for _, members in groups:
             best = sorted(members, key=lambda item: CONFIDENCE[item.confidence])
+            classification = next((item for item in best if item.tactic_id),
+                                  next((item for item in best if item.mitre_technique), best[0]))
             timeline.append(members[0].model_copy(update={
                 "description": max((item.description for item in members), key=len),
                 "confidence": best[0].confidence,
-                "mitre_technique": next((item.mitre_technique for item in best if item.mitre_technique), None),
+                "mitre_technique": classification.mitre_technique,
+                "tactic_id": classification.tactic_id,
                 "clock_skew_note": next((item.clock_skew_note for item in best if item.clock_skew_note), None),
             }))
     return _order_timeline(timeline, evidence)
@@ -320,6 +323,9 @@ def _merge(investigations: list[_Investigation]) -> tuple[list[IncidentReport], 
         else:
             report = AttackChainReport(
                 incident_summary="\n\n".join(dict.fromkeys(item.report.incident_summary for item in sources)),
+                verdict_rationale="\n\n".join(dict.fromkeys(
+                    item.report.verdict_rationale for item in sources if item.report.verdict_rationale
+                )) or None,
                 timeline=_merge_nodes((node for item in sources for node in item.report.timeline), evidence),
                 affected_hosts=list(dict.fromkeys(host for item in sources for host in item.report.affected_hosts)),
                 unverified_hypotheses=list(dict.fromkeys(
@@ -354,6 +360,9 @@ def investigate_alerts(
     covered_log_ids: dict[str, int] = {}
     covered_host_guids: dict[tuple[str, str], int] = {}
     plan, skipped = [], []
+    dismissed, inconclusive = [], []
+    non_malicious_traces = []
+    investigated = 0
     truncated = 0
     for cluster_id, cluster in enumerate(clusters, start=1):
         anchors = _anchors(cluster)
@@ -379,13 +388,20 @@ def investigate_alerts(
                 "covered_by_cluster_ids": [investigations[owner].cluster_id for owner in sorted(set(owners))],
             })
             continue
-        if len(investigations) >= max_incidents:
+        if investigated >= max_incidents:
             details["status"] = "truncated"
             truncated += 1
             continue
         details["status"] = "investigated"
         print(f"[Incident] 调查候选簇 {cluster_id}/{len(clusters)}，代表锚点 {len(anchors)} 条", flush=True)
         report = agent.run(anchors[0], extra_alerts=anchors[1:])
+        investigated += 1
+        if report.verdict != "malicious":
+            details["status"] = "dismissed" if report.verdict == "benign" else "inconclusive"
+            assessment = ClusterAssessment(cluster_id=cluster_id, report=report)
+            (dismissed if report.verdict == "benign" else inconclusive).append(assessment)
+            non_malicious_traces.append({"cluster_id": cluster_id, "verdict": report.verdict, "trace": agent.trace})
+            continue
         evidence = _records(engine, (key for node in report.timeline for key in node.supporting_log_ids))
         for key, row in evidence.items():
             covered_log_ids.setdefault(key, len(investigations))
@@ -397,11 +413,14 @@ def investigate_alerts(
     cluster_to_incident = {key: item["incident_id"] for item in mapping for key in item["cluster_ids"]}
     batch = MultiIncidentReport(
         total_raw_alerts=len(alerts), folded_alert_count=sum(map(len, clusters)), cluster_count=len(clusters),
-        investigated_count=len(investigations), skipped_covered_count=len(skipped),
+        investigated_count=investigated, skipped_covered_count=len(skipped),
         merged_count=len(investigations) - len(incidents), truncated_cluster_count=truncated, incidents=incidents,
+        benign_dismissed_count=len(dismissed), dismissed_clusters=dismissed, inconclusive_clusters=inconclusive,
     )
     trace = {
-        "statistics": batch.model_dump(exclude={"incidents"}),
+        "statistics": batch.model_dump(exclude={"incidents", "dismissed_clusters", "inconclusive_clusters"}),
+        "dismissed_clusters": [item for item in non_malicious_traces if item["verdict"] == "benign"],
+        "inconclusive_clusters": [item for item in non_malicious_traces if item["verdict"] == "inconclusive"],
         "cluster_plan": plan,
         "skipped": [
             item | {"incident_ids": sorted({cluster_to_incident[key] for key in item["covered_by_cluster_ids"]})}

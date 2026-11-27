@@ -121,7 +121,7 @@ class OrchestratorTests(unittest.TestCase):
         evidence = {row["log_id"]: LogRecord.model_validate(row) for row in rows}
         first = report_data([node(anchors[0]), node(network, 2, confidence="medium")])
         second = report_data([node(anchors[1]), node(
-            network, 2, supporting_log_ids=["net", "aux"], mitre_technique="T1007",
+            network, 2, supporting_log_ids=["net", "aux"], mitre_technique="T1007", tactic_id="TA0007",
             description="A longer observation supported by two log records.", clock_skew_note="1 s",
         )])
         third = chain(anchors[2], creation).model_dump()
@@ -152,6 +152,22 @@ class OrchestratorTests(unittest.TestCase):
                          ("high", "T1007", "1 s"))
         self.assertIn("longer observation", points[1].description)
         self.assertEqual(batch.incidents[1].report, chain(anchors[3]))
+
+    def test_benign_cluster_is_counted_and_isolated(self):
+        benign, malicious = record("benign"), record("malicious", host="other")
+        agent = Mock(trace={})
+        agent.run.side_effect = [
+            AttackChainReport.model_validate(report_data([]) | {"verdict": "benign"}),
+            chain(malicious),
+        ]
+        batch, trace = investigate_alerts(self.engine(benign, malicious), agent, [
+            alert_for(benign, severity="critical"), alert_for(malicious),
+        ], 2)
+        self.assertEqual(batch.investigated_count, 2)
+        self.assertEqual(batch.benign_dismissed_count, 1)
+        self.assertEqual(batch.dismissed_clusters[0].cluster_id, 1)
+        self.assertEqual(trace["dismissed_clusters"][0]["verdict"], "benign")
+        self.assertEqual(trace["merge_mapping"], [{"incident_id": 1, "cluster_ids": [2]}])
 
     def test_cap_and_deduplicate_representative_anchors(self):
         rows = [record(str(i), host="cluster", process_guid="{family}") for i in range(7)]

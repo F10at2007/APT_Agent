@@ -7,10 +7,30 @@ from unittest.mock import Mock, patch
 import main
 from support import completion, node, record, report_data, settings, write_logs
 from src.agent import APTHunterAgent
-from src.schema import AttackChainReport
+from src.schema import AttackChainReport, MultiIncidentReport
 
 
 class RenderTests(unittest.TestCase):
+    def test_multi_report_preserves_paragraphs_and_counts_distinct_rules(self):
+        row = record("ref")
+        alerts = [
+            {"alert": dict(rule_name=rule, severity="high", matched_log_id="ref", host=row["host"],
+                           timestamp=row["timestamp"], summary="Review"), "duplicate_count": 0,
+             "folded_log_ids": ["ref"]}
+            for rule in ("Rule A", "Rule B", "Rule A")
+        ]
+        data = report_data([node(row)]) | {"incident_summary": "First\n\n# Second", "verdict_rationale": "Evidence"}
+        batch = MultiIncidentReport.model_validate(dict(
+            total_raw_alerts=3, folded_alert_count=3, cluster_count=1, investigated_count=1,
+            skipped_covered_count=0, merged_count=0, truncated_cluster_count=0,
+            incidents=[dict(incident_id=1, report=data, trigger_alerts=alerts, absorbed_alerts=[])],
+        ))
+        markdown = main.render_multi_report(batch)
+        self.assertIn("## Incident 1：Rule A 等 2 类规则", markdown)
+        self.assertIn("First\n\n&#35; Second\n\n研判结论 · malicious", markdown)
+        self.assertIn("研判依据 · Evidence", markdown)
+        self.assertIn("ATT&CK 战术阶段 · TA0002 (执行 / Execution)", markdown)
+
     def test_safe_and_copyable_markdown(self):
         row = record("ref", "2025-01-01T08:02:00+08:00")
         description = r"C:\Windows\cmd.exe {1234-ABCD} <script> [link](example) **bold**"

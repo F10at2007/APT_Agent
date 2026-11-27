@@ -14,6 +14,7 @@ from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage, ChatCompletionMessageParam
 from pydantic import ValidationError
 
+from .attack_taxonomy import validate_technique_tactic
 from .config import DEFAULT_QUERY_LIMIT, Settings
 from .log_engine import LogEngine, LogRow
 from .prompts import FINAL_REPORT_PROMPT, SYSTEM_PROMPT
@@ -371,10 +372,18 @@ class APTHunterAgent:
         raise ValueError(f"报告两次校验失败：{problem}")
 
     @staticmethod
-    def _verify_report(report: AttackChainReport, evidence: dict[str, LogRecord]) -> None:
+    def _verify_report(
+        report: AttackChainReport, evidence: dict[str, LogRecord], *, require_tactics: bool = True,
+    ) -> None:
+        if report.verdict == "benign" and (report.timeline or report.affected_hosts):
+            raise ValueError("benign 研判要求 timeline 和 affected_hosts 均为空数组")
+        if report.verdict == "malicious" and require_tactics and not any(node.tactic_id for node in report.timeline):
+            raise ValueError("malicious 研判要求非空 timeline，且至少一个节点填写 tactic_id")
         latest_by_host: dict[str, datetime] = {}
         mismatched_anchors = []
         for index, node in enumerate(report.timeline, start=1):
+            if node.tactic_id and not validate_technique_tactic(node.mitre_technique, node.tactic_id):
+                raise ValueError(f"step {index}: {node.mitre_technique} 与 tactic_id {node.tactic_id.value} 不匹配")
             if node.step_index != index:
                 raise ValueError("时间线 step_index 必须从 1 连续递增")
             ids = set(node.supporting_log_ids)

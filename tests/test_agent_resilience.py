@@ -101,6 +101,21 @@ class AgentResilienceTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 EvidenceNode.model_validate(node(self.rows[0], mitre_technique=value))
 
+    def test_verdict_and_tactic_gate(self):
+        valid = report_data([node(self.rows[0], tactic_id="TA0007", mitre_technique="T1007")])
+        self.agent._verify_report(AttackChainReport.model_validate(valid), self.evidence)
+        benign = report_data([]) | {"verdict": "benign"}
+        self.agent._verify_report(AttackChainReport.model_validate(benign), self.evidence)
+        for data, error in (
+            (valid | {"verdict": "benign"}, "benign"),
+            (benign | {"affected_hosts": ["host-a"]}, "benign"),
+            (report_data([]), "malicious"),
+            (report_data([node(self.rows[0], tactic_id=None)]), "malicious"),
+            (report_data([node(self.rows[0], mitre_technique="T1021.002")]), "T1021"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.agent._verify_report(AttackChainReport.model_validate(data), self.evidence)
+
     def test_report_schema_exposes_full_timestamp_format_to_model(self):
         timestamp = AttackChainReport.model_json_schema()["$defs"]["EvidenceNode"]["properties"]["timestamp"]
         example = timestamp["examples"][0]
