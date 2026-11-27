@@ -2,7 +2,7 @@
   {
     "id": "covenant_sc_query",
     "log_path": "data/logs/otrf_covenant_sc_query_dcerpc_smb_svcctl_sysmon.jsonl",
-    "report_path": "report_v4.json",
+    "report_path": "report_v5.json",
     "rule_name": "OTRF Sysmon Service Control Process",
     "anchor_log_id": "otrf:covenant_sc_query_dcerpc_smb_svcctl_2020-08-05034820.json:126",
     "expected_hosts": ["WORKSTATION5.theshire.local", "MORDORDC.theshire.local"],
@@ -14,6 +14,7 @@
       {"channel": "Security", "event_id": "5145"}
     ],
     "expected_mitre": [["T1007"], ["T1021.002"]],
+    "expected_tactics": ["TA0007", "TA0008"],
     "max_validation_retries": 0
   },
   {
@@ -30,6 +31,7 @@
       {"channel": "Security", "event_id": "4688"}
     ],
     "expected_mitre": [["T1003", "T1003.001"]],
+    "expected_tactics": ["TA0006"],
     "max_validation_retries": 1
   },
   {
@@ -48,6 +50,19 @@
       {"channel": "System", "event_id": "7045"}
     ],
     "expected_mitre": [["T1059.001"], ["T1021.006"], ["T1569.002", "T1543.003", "T1021.002"]],
+    "expected_tactics": ["TA0002", "TA0008"],
     "max_validation_retries": 1
+  },
+  {
+    "id": "benign_ops",
+    "log_path": "eval/fixtures/benign_ops.jsonl",
+    "report_path": "report_benign.json",
+    "alert_path": "eval/fixtures/benign_ops_alert.json",
+    "rule_name": "Scheduled PowerShell Execution Review",
+    "anchor_log_id": "ops:powershell:3",
+    "expected_verdict": "benign",
+    "expected_tactics": [],
+    "expected_attack_log_ids": [],
+    "max_validation_retries": 0
   }
 ]

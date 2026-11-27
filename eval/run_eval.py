@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
-from typing import Annotated
+from typing import Annotated, Literal
 
 import duckdb
 from pydantic import BaseModel, Field, TypeAdapter
@@ -22,6 +22,7 @@ if not __package__:
 
 from main import main as investigate
 from src.agent import APTHunterAgent
+from src.attack_taxonomy import TacticId, validate_technique_tactic
 from src.log_engine import LogEngine
 from src.schema import AttackChainReport, EvidenceNode, InitialAlert, LogRecord, parse_timestamp
 from src.sigma_scanner import SigmaScanner
@@ -42,11 +43,15 @@ class Case(BaseModel):
     report_path: Path
     rule_name: str
     anchor_log_id: str
-    expected_hosts: list[str] = Field(min_length=1)
-    expected_entities: list[str] = Field(min_length=1)
-    expected_channels: list[str] = Field(min_length=1)
-    expected_events: list[ExpectedEvent] = Field(min_length=1)
-    expected_mitre: list[Annotated[list[str], Field(min_length=1)]] = Field(min_length=1)
+    alert_path: Path | None = None
+    expected_verdict: Literal["malicious", "benign", "inconclusive"] = "malicious"
+    expected_tactics: list[TacticId] = Field(default_factory=list)
+    expected_attack_log_ids: list[str] | None = None
+    expected_hosts: list[str] = Field(default_factory=list)
+    expected_entities: list[str] = Field(default_factory=list)
+    expected_channels: list[str] = Field(default_factory=list)
+    expected_events: list[ExpectedEvent] = Field(default_factory=list)
+    expected_mitre: list[Annotated[list[str], Field(min_length=1)]] = Field(default_factory=list)
     forbidden_mitre: list[str] = Field(default_factory=list)
     max_validation_retries: int = Field(ge=0)
 
@@ -82,6 +87,13 @@ class Trace(BaseModel):
 
 @dataclass
 class Score:
+    verdict: str
+    tactic_f1: float
+    attack_log_precision: float | None
+    attack_log_recall: float | None
+    attack_log_score: float
+    attack_chain_score: float
+    competition_score: float
     reference_hit: float
     coordinate_hit: float
     host_recall: float
@@ -99,6 +111,14 @@ class Score:
 
 
 def resolve_alert(case: Case, engine: LogEngine) -> InitialAlert:
+    if case.alert_path is not None:
+        alert = InitialAlert.model_validate_json((ROOT / case.alert_path).read_text(encoding="utf-8"))
+        records = engine.get_log_by_id(case.anchor_log_id)
+        if (alert.rule_name != case.rule_name or alert.matched_log_id != case.anchor_log_id or not records
+                or alert.host != records[0]["host"]
+                or parse_timestamp(alert.timestamp) != parse_timestamp(records[0]["timestamp"])):
+            raise ValueError("Manual anchor differs from the case or source record")
+        return alert
     for alert in SigmaScanner(RULES_PATH).scan(engine):
         if alert.rule_name == case.rule_name and alert.matched_log_id == case.anchor_log_id:
             return alert
@@ -109,10 +129,12 @@ def _recall(expected: list[str], observed: set[str], label: str, issues: list[st
     missing = [value for value in expected if value.casefold() not in observed]
     if missing:
         issues.append(f"Missing {label}: {', '.join(missing)}")
-    return (len(expected) - len(missing)) / len(expected)
+    return 1 - len(missing) / max(len(expected), 1)
 
 
-def _causal_warnings(timeline: Sequence[EvidenceNode], evidence: dict[str, LogRecord]) -> list[str]:
+def _causal_diagnostics(
+    timeline: Sequence[EvidenceNode], evidence: dict[str, LogRecord],
+) -> tuple[list[str], float]:
     by_process: dict[tuple[str, str], list[tuple[int, datetime, LogRecord]]] = {}
     for node in timeline:
         timestamp = parse_timestamp(node.timestamp)
@@ -126,12 +148,19 @@ def _causal_warnings(timeline: Sequence[EvidenceNode], evidence: dict[str, LogRe
                     by_process.setdefault(key, []).append((node.step_index, timestamp, row))
 
     warnings = []
+    pairs, inversions = set(), set()
     for (host, guid), events in by_process.items():
         for creation_step, creation_time, creation in events:
             if creation.event_id != "1":
                 continue
             for event_step, event_time, event in events:
-                if event.event_id != "1" and (creation_step > event_step or creation_time > event_time):
+                if event.event_id == "1":
+                    continue
+                pair = (creation_step, event_step)
+                pairs.add(pair)
+                if creation_step > event_step:
+                    inversions.add(pair)
+                if creation_step > event_step or creation_time > event_time:
                     reasons = []
                     if creation_step > event_step:
                         reasons.append("timeline order")
@@ -142,11 +171,17 @@ def _causal_warnings(timeline: Sequence[EvidenceNode], evidence: dict[str, LogRe
                         f"EventID 1 step {creation_step} ({creation.log_id}) follows "
                         f"EventID {event.event_id} step {event_step} ({event.log_id}) in {' and '.join(reasons)}"
                     )
-    return list(dict.fromkeys(warnings))
+    return list(dict.fromkeys(warnings)), 1 - len(inversions) / max(len(pairs), 1)
+
+
+def _f1(true_positives: int, expected: int, predicted: int) -> float:
+    return 2 * true_positives / (expected + predicted) if expected + predicted else 1.0
 
 
 def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace: Trace) -> Score:
     issues: list[str] = []
+    if report.verdict != case.expected_verdict:
+        issues.append(f"Expected verdict {case.expected_verdict}, got {report.verdict}")
     references = [log_id for node in report.timeline for log_id in node.supporting_log_ids]
     unique_ids = list(dict.fromkeys(references))
     evidence: dict[str, LogRecord] = {}
@@ -174,7 +209,7 @@ def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace
         log_id: evidence[log_id]
         for node in anchored for log_id in node.supporting_log_ids if log_id in evidence
     }
-    if case.anchor_log_id not in cited:
+    if case.expected_verdict == "malicious" and case.anchor_log_id not in cited:
         issues.append("Report omits the investigation anchor")
     verified_hosts = {node.host for node in anchored}.intersection(report.affected_hosts)
     report_text = "\n".join([
@@ -204,6 +239,55 @@ def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace
     if missing_groups:
         issues.append(f"Missing MITRE groups: {', '.join(missing_groups)}")
 
+    expected_tactics = set(case.expected_tactics)
+    reported_tactics = {node.tactic_id for node in report.timeline if node.tactic_id}
+    verified_tactics = {
+        node.tactic_id for node in anchored
+        if node.tactic_id and all(log_id in evidence for log_id in node.supporting_log_ids)
+        and validate_technique_tactic(node.mitre_technique, node.tactic_id)
+        and (node.mitre_technique is None or node.mitre_technique in valid_codes)
+    }
+    missing_tactics = expected_tactics - verified_tactics
+    if missing_tactics:
+        issues.append("Missing evidence-backed tactics: " + ", ".join(sorted(missing_tactics)))
+
+    host_recall = _recall(case.expected_hosts, {host.casefold() for host in verified_hosts}, "hosts", issues)
+    entity_recall = _recall(case.expected_entities, observed_entities, "entities", issues)
+    channel_coverage = _recall(case.expected_channels, observed_channels, "channels", issues)
+    event_coverage = _recall([f"{event.channel}/{event.event_id}" for event in case.expected_events],
+                             observed_events, "events", issues)
+    mitre_recall = 1 - len(missing_groups) / max(len(case.expected_mitre), 1)
+    coordinate_hit = len(anchored) / max(len(report.timeline), 1)
+    reference_hit = sum(log_id in evidence for log_id in references) / max(len(references), 1)
+    warnings, causal_factor = _causal_diagnostics(anchored, evidence)
+    log_precision = log_recall = None
+    if case.expected_attack_log_ids is not None:
+        expected_ids = set(case.expected_attack_log_ids)
+        true_positives = len(expected_ids & cited.keys())
+        log_precision = true_positives / len(unique_ids) if unique_ids else float(not expected_ids)
+        log_recall = true_positives / len(expected_ids) if expected_ids else 1.0
+    if case.expected_verdict == "benign":
+        clean = report.verdict == "benign" and not (report.timeline or report.affected_hosts)
+        if report.timeline or report.affected_hosts:
+            issues.append(f"Benign case reports {len(unique_ids)} distinct attack logs and {len(report.affected_hosts)} hosts")
+        tactic_f1 = attack_log_score = attack_chain_score = float(clean)
+        if not report.timeline:
+            reference_hit = coordinate_hit = 1.0
+    else:
+        tactic_f1 = _f1(len(expected_tactics & verified_tactics), len(expected_tactics), len(reported_tactics))
+        if not expected_tactics and not reported_tactics:
+            tactic_f1 = 0.0
+        if case.expected_attack_log_ids is not None:
+            attack_log_score = _f1(true_positives, len(expected_ids), len(unique_ids))
+        else:
+            evidence_precision = len(cited) / max(len(unique_ids), 1)
+            attack_log_score = evidence_precision * mean((channel_coverage, event_coverage, entity_recall))
+        # Each required MITRE group is an accepted set of labels for a core step.
+        anchored_codes = {node.mitre_technique for node in anchored} & valid_codes
+        step_coverage = sum(bool(anchored_codes.intersection(group)) for group in case.expected_mitre)
+        step_coverage = step_coverage / len(case.expected_mitre) if case.expected_mitre else 1.0
+        attack_chain_score = mean((step_coverage, entity_recall, host_recall)) * coordinate_hit * causal_factor
+
     anchor = engine.get_log_by_id(case.anchor_log_id)
     actual_alert = trace.initial_alert
     if (actual_alert.matched_log_id != case.anchor_log_id or actual_alert.rule_name != case.rule_name
@@ -226,16 +310,22 @@ def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace
         if completed and all(request.usage is not None for request in completed) else None
     )
     return Score(
-        reference_hit=sum(log_id in evidence for log_id in references) / max(len(references), 1),
-        coordinate_hit=len(anchored) / max(len(report.timeline), 1),
-        host_recall=_recall(case.expected_hosts, {host.casefold() for host in verified_hosts}, "hosts", issues),
-        entity_recall=_recall(case.expected_entities, observed_entities, "entities", issues),
-        channel_coverage=_recall(case.expected_channels, observed_channels, "channels", issues),
-        event_coverage=_recall([f"{event.channel}/{event.event_id}" for event in case.expected_events],
-                              observed_events, "events", issues),
-        mitre_recall=1 - len(missing_groups) / len(case.expected_mitre),
+        verdict=report.verdict,
+        tactic_f1=tactic_f1,
+        attack_log_precision=log_precision,
+        attack_log_recall=log_recall,
+        attack_log_score=attack_log_score,
+        attack_chain_score=attack_chain_score,
+        competition_score=30 * tactic_f1 + 20 * attack_log_score + 50 * attack_chain_score,
+        reference_hit=reference_hit,
+        coordinate_hit=coordinate_hit,
+        host_recall=host_recall,
+        entity_recall=entity_recall,
+        channel_coverage=channel_coverage,
+        event_coverage=event_coverage,
+        mitre_recall=mitre_recall,
         extra_mitre=sorted(valid_codes - {code for group in case.expected_mitre for code in group}),
-        causal_warnings=_causal_warnings(report.timeline, evidence),
+        causal_warnings=warnings,
         request_seconds=sum(request.duration_ms for request in trace.model_requests) / 1000,
         tokens=tokens,
         validation_retries=validation_retries,
@@ -284,18 +374,20 @@ def main(argv: list[str] | None = None) -> int:
             errors[case.id] = str(exc)
 
     metrics = ("reference_hit", "coordinate_hit", "host_recall", "entity_recall", "channel_coverage",
-               "event_coverage", "mitre_recall")
-    print("| Case | References | Coordinates | Hosts | Entities | Channels | Events | MITRE recall | Model s | Tokens | Validation retries | Request retries | Result |")
-    print("|" + "---|" * 13)
+               "event_coverage", "mitre_recall", "tactic_f1", "attack_log_score", "attack_chain_score")
+    print("| Case | Verdict | References | Coordinates | Hosts | Entities | Channels | Events | MITRE recall | "
+          "TA F1 | Attack logs | Chain | Score | Model s | Tokens | Validation retries | Request retries | Result |")
+    print("|" + "---|" * 18)
     for case in cases:
         score = scores.get(case.id)
         if score is None:
-            print(f"| {case.id} |" + " — |" * 11 + " ERROR |")
+            print(f"| {case.id} |" + " — |" * 16 + " ERROR |")
             continue
         values = " | ".join(f"{getattr(score, metric):.1%}" for metric in metrics)
         tokens = score.tokens if score.tokens is not None else "—"
         status = "FAIL" if score.issues else "PASS"
-        print(f"| {case.id} | {values} | {score.request_seconds:.2f} | {tokens} | "
+        print(f"| {case.id} | {score.verdict} | {values} | {score.competition_score:.2f} | "
+              f"{score.request_seconds:.2f} | {tokens} | "
               f"{score.validation_retries} | {score.request_retries} | {status} |")
     passed = sum(not score.issues for score in scores.values())
     if scores:
@@ -304,13 +396,17 @@ def main(argv: list[str] | None = None) -> int:
         tokens = sum(score.tokens or 0 for score in scores.values()) if all(score.tokens is not None for score in scores.values()) else "—"
         validation = sum(score.validation_retries for score in scores.values())
         retries = sum(score.request_retries for score in scores.values())
-        print(f"| Summary ({len(scores)}/{len(cases)} scored) | {values} | {seconds:.2f} | {tokens} | "
+        average = mean(score.competition_score for score in scores.values())
+        print(f"| Summary ({len(scores)}/{len(cases)} scored) | — | {values} | {average:.2f} | {seconds:.2f} | {tokens} | "
               f"{validation} | {retries} | {passed}/{len(cases)} |")
     for case_id, score in scores.items():
         for issue in score.issues:
             print(f"[{case_id}] {issue}")
         if score.extra_mitre:
             print(f"[{case_id}] Extra MITRE: {', '.join(score.extra_mitre)}")
+        if score.attack_log_precision is not None and score.attack_log_recall is not None:
+            print(f"[{case_id}] Exact attack-log precision / recall: "
+                  f"{score.attack_log_precision:.1%} / {score.attack_log_recall:.1%}")
         for warning in score.causal_warnings:
             print(f"[{case_id}] Causal warning: {warning}")
     for case_id, error in errors.items():

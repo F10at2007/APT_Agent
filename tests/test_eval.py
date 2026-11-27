@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from eval.run_eval import Case, EvalReport, Trace, run_case, score_report
+from eval.run_eval import Case, EvalReport, Trace, resolve_alert, run_case, score_report
 from src.log_engine import LogEngine
 from src.schema import AttackChainReport
 from support import node, record, report_data, write_logs
@@ -110,6 +110,61 @@ class EvalTests(unittest.TestCase):
                 self.assertIn("EventID 3", score.causal_warnings[0])
                 self.assertIn("timestamps differ by 1s", score.causal_warnings[0])
                 self.assertEqual("timeline order" in score.causal_warnings[0], order[0] == 1)
+                self.assertEqual(score.attack_chain_score, 0.0 if order[0] == 1 else 1.0)
+
+    def test_competition_weights_use_evidence_backed_tactics_and_exact_log_set(self):
+        self.case.expected_tactics = ["TA0002", "TA0008"]
+        self.case.expected_attack_log_ids = ["anchor", "network"]
+        score = self.score()
+        self.assertAlmostEqual(score.tactic_f1, 2 / 3)
+        self.assertEqual(score.attack_log_score, 0.5)
+        self.assertEqual((score.attack_log_precision, score.attack_log_recall), (0.5, 0.5))
+        self.assertEqual(score.attack_chain_score, 1.0)
+        self.assertEqual(score.competition_score, 80.0)
+        self.assertIn("Missing evidence-backed tactics: TA0008", score.issues)
+
+        self.case.expected_tactics = ["TA0002"]
+        self.case.expected_attack_log_ids = ["anchor", "remote"]
+        self.report["verdict"] = "malicious"
+        score = self.score()
+        self.assertEqual(score.competition_score, 100)
+        self.assertEqual(score.issues, [])
+
+        self.report["timeline"][0]["timestamp"] = "2025-01-01T01:02:00Z"
+        self.report["timeline"][1]["tactic_id"] = None
+        score = self.score()
+        self.assertEqual(score.tactic_f1, 0)
+        self.assertEqual(score.attack_log_score, 0.5)
+        self.assertAlmostEqual(score.attack_chain_score, 1 / 6)
+        self.assertTrue(score.issues)
+
+    def test_fallback_log_score_combines_precision_and_expected_coverage(self):
+        self.report["timeline"][1]["supporting_log_ids"].append("forged")
+        self.report["timeline"][1]["description"] = "Authentication"
+        score = self.score()
+        self.assertAlmostEqual(score.attack_log_score, (2 / 3) * (1 + 1 + 0.5) / 3)
+        self.assertAlmostEqual(score.attack_chain_score, (1 + 0.5 + 1) / 3)
+
+    def test_benign_pass_requires_no_attack_evidence(self):
+        for expected in ("expected_hosts", "expected_entities", "expected_channels",
+                         "expected_events", "expected_mitre"):
+            setattr(self.case, expected, [])
+        self.case.expected_verdict = "benign"
+        self.case.expected_attack_log_ids = []
+        self.case.alert_path = self.directory / "manual.json"
+        self.case.alert_path.write_text(self.trace(self.report).initial_alert.model_dump_json(), encoding="utf-8")
+        self.assertEqual(resolve_alert(self.case, self.engine).matched_log_id, "anchor")
+        malicious = self.score()
+        self.assertEqual(malicious.competition_score, 0)
+        self.assertTrue(malicious.issues)
+        self.report["verdict"] = "benign"
+        false_evidence = self.score()
+        self.assertEqual(false_evidence.competition_score, 0)
+        self.assertTrue(false_evidence.issues)
+        self.report = report_data([]) | {"verdict": "benign", "verdict_rationale": "Routine job"}
+        clean = self.score()
+        self.assertEqual((clean.verdict, clean.tactic_f1, clean.competition_score), ("benign", 1.0, 100))
+        self.assertEqual(clean.issues, [])
 
     def test_forged_id_reduces_reference_and_coordinate_hit(self):
         self.report["timeline"][1]["supporting_log_ids"] = ["made-up"]
