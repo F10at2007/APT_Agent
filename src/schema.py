@@ -75,6 +75,11 @@ class LogRecord(StrictModel):
     target_filename: str | None = None
     network_uid: str | None = None
     protocol: str | None = None
+    logon_id: str | None = None
+    user_sid: str | None = None
+    logon_type: str | None = None
+    logon_role: str | None = None
+    session_user: str | None = None
     raw_msg: str
 
 
@@ -104,6 +109,9 @@ class AttackChainReport(StrictModel):
     incident_summary: NonEmptyStr
     affected_hosts: list[NonEmptyStr]
     timeline: list[EvidenceNode]
+    observations: list[EvidenceNode] = Field(default_factory=list,
+        description='Investigation observations, not confirmed attack steps or submitted attack evidence. '
+                    'Host/time identify one representative cited record when an observation aggregates context.')
     unverified_hypotheses: list[NonEmptyStr]
     verdict: Literal["malicious", "benign", "inconclusive"] = "malicious"
     verdict_rationale: NonEmptyStr | None = None

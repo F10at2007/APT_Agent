@@ -12,6 +12,18 @@ from src.schema import LogRecord
 
 
 class ImporterTests(unittest.TestCase):
+    def test_remote_thread_maps_source_identity_not_provider_process_id(self):
+        directory=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source=directory/'remote.json'
+        output=directory/'normalized.jsonl'
+        source.write_text(json.dumps(dict(Hostname='host-a',UtcTime='2025-01-01 00:02:00',
+            Channel='Microsoft-Windows-Sysmon/Operational',EventID=8,ProcessId=999,
+            SourceProcessId=42,SourceProcessGuid='SOURCE',SourceImage=r'C:\Windows\powershell.exe',
+            TargetImage=r'C:\Windows\System32\lsass.exe'))+'\n',encoding='utf-8')
+        self.assertEqual(main([str(source),'--output',str(output)]),0)
+        row=LogRecord.model_validate_json(output.read_text(encoding='utf-8').strip())
+        self.assertEqual((row.process_guid,row.pid,row.process_name),('SOURCE','42','powershell.exe'))
+
     def test_list_datasets_without_download(self):
         output = StringIO()
         with redirect_stdout(output), patch("import_otrf_sysmon.urlopen") as download:

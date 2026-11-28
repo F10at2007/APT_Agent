@@ -110,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if args.strict and summary["status"] == "needs_review" else 0
     except Exception as exc:
         summary.update(status="failed", error_type=type(exc).__name__)
+        failure_trace = results / f"report_{case.id}.trace.failure.json"
+        if failure_trace.exists():
+            summary['failure_trace'] = str(failure_trace)
         print(f"Benchmark failed: {type(exc).__name__}. Check dependencies, archive, and model configuration.", file=sys.stderr)
         return 1
     finally:

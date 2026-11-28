@@ -20,6 +20,7 @@ SYSTEM_PROMPT = """你是防御方的 APT 日志溯源分析员。只分析提�
 主机、进程和实体交叉验证。尽量用一轮汇总、一轮并行检索和一轮必要的证据核对。
 先查找良性解释。PowerShell、脚本、远程连接、系统管理工具本身不证明恶意。结合父子进程、路径、账号、目标与行为基线辨别周期运维。
 用 profile_baselines 查看主机在可用时间范围内的重复父子进程与常见目标，低频仅是调查线索。用 query_logs 精确核对账号、父进程、通道和网络字段。
+Security 记录含 logon_id 和 user_sid 时，优先用 get_logon_session 按同主机、登录会话和账号 SID 检索认证、共享访问及服务安装；不能仅按账号名或相同时间关联。会话中也可能包含正常活动，仍需逐条判断。
 同时有网络侧日志时，用 correlate_network_flow 按 Zeek UID 或双向地址端口关联 Sysmon、Security 和 Zeek；按锚点时间限制窗口。重复日志与相同端口只提供关联线索。
 只为会改变结论的证据缺口追加查询。已有结果覆盖的范围直接复用，只在需要补证时调整目标实体、事件或分页范围。
 已查清进程链、相关网络活动和现有远程审计线索后结束检索。
@@ -51,6 +52,9 @@ FINAL_REPORT_PROMPT = (
     "从 supporting_log_ids 排除正常背景、仅用于基线的记录和未证实的关联；禁止把整个查询结果批量当作攻击证据。"
     "逐一核对字段拼写，技术编号字段只能写作 mitre_technique。"
     "显式填写 verdict 和 verdict_rationale。malicious 至少一个节点填准确 tactic_id，benign 的 timeline 和 affected_hosts 均为 []。"
+    "timeline只放已确认攻击步骤。inconclusive的timeline与affected_hosts也为[]；"
+    "有日志依据但未确认恶意的活动放入observations，沿用相同节点字段并将技术、战术填null。"
+    "observations属于调查观察，不作为攻击日志提交，仍必须引用工具已返回的真实记录。"
     "同主机跨通道时间差超过 5 秒时，可附上其他通道的日志 ID 作为佐证；"
     "需要独立节点时，使用该通道的原始时间并遵守同主机排序约束。\n"
     "时间线节点格式示例（仅示范键和格式，内容全部替换为实际证据）：\n"
@@ -58,3 +62,22 @@ FINAL_REPORT_PROMPT = (
     '"host":"example.invalid","description":"日志支持的观察","supporting_log_ids":["example-id"],"confidence":"high"}\n'
     + json.dumps(AttackChainReport.model_json_schema(), ensure_ascii=False)
 )
+
+AUTHENTICATION_POLICY = """
+成功登录记录属于调查线索，不自动属于攻击。当前启用保守认证提交策略：
+只有另一条已确认为攻击动作并将被引用的 Security 4688、4697、5140 或5145，与4624记录同主机、
+具有相同有效 logon_id 和 user_sid，且相差不超过5分钟时，才把该登录作为攻击证据提交。
+账号名、来源IP或时间相近不足以替代会话关联；系统共享登录ID不能作为关联键。
+缺字段或缺直接动作时保留关联假设，不把登录判成良性，也不要为了通过校验编造字段或扩大攻击引用。
+这是当前工具的保守证据边界，不意味着其他取证方式无法证明认证与攻击的关系。
+"""
+
+MEMORY_TARGET_POLICY = """
+当前启用内存目标证据核验。comsvcs MiniDump、固定PID（包括768）、转储文件名本身不证明目标是LSASS。
+目标不清楚时，用 get_memory_target 对实际转储进程的日志ID核对目标创建／终止和调用方访问事件；
+先核对最新进程实例，不能将已终止或其他主机相同PID关联到本次事件。目标进程创建／终止是身份上下文，
+不得因此把它们作为攻击日志提交。目标未知时只陈述已观察的转储，将LSASS或凭据窃取推断放入待验证假设。
+即使证据证明访问了LSASS，仍需结合调用方和上下文判定是否恶意；安全工具和授权取证不自动属于攻击。
+当全部活动仅为目标未知或业务进程的单次内存转储，缺少独立攻击行为或恶意目的证据时，应填inconclusive。
+低频、ProgramData路径、PowerShell父进程和rundll32工具本身不是独立恶意证据，不能仅换技术编号维持恶意结论。
+"""

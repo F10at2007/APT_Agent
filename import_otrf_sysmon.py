@@ -27,6 +27,7 @@ DATASETS = {
         BENCHMARK_ROOT + "atomic/windows/credential_access/host/empire_mimikatz_logonpasswords.zip"
     ),
     "apt29_day1": BENCHMARK_ROOT + "compound/apt29/day1/apt29_evals_day1_manual.zip",
+    "empire_smbexec": BENCHMARK_ROOT + "atomic/windows/lateral_movement/host/empire_smbexec_dcerpc_smb_svcctl.zip",
 }
 SECURITY_EVENTS = frozenset({"4624", "4625", "4648", "4688", "4697", "5140", "5145"})
 POWERSHELL_CHANNEL = "Microsoft-Windows-PowerShell/Operational"
@@ -69,7 +70,7 @@ def _convert(source: TextIO, member: str, output: TextIO, *, sysmon_only: bool =
             if not sysmon and (sysmon_only or not (security or system or powershell)):
                 continue
             stamp = entry.get("UtcTime") or entry.get("@timestamp") or entry.get("EventTime")
-            access = sysmon and event_id == "10"
+            access = sysmon and event_id in {"8","10"}
             image = entry.get("SourceImage") if access else (
                 entry.get("Image") or entry.get("NewProcessName") or entry.get("ProcessName")
             )
@@ -103,7 +104,8 @@ def _convert(source: TextIO, member: str, output: TextIO, *, sysmon_only: bool =
                 share_name=_optional_text(entry.get("ShareName")),
                 relative_target_name=_optional_text(entry.get("RelativeTargetName")),
                 service_name=_optional_text(entry.get("ServiceName")),
-                process_guid=_optional_text(entry.get("SourceProcessGUID" if access else "ProcessGuid")),
+                process_guid=_optional_text((entry.get("SourceProcessGUID") or entry.get("SourceProcessGuid"))
+                    if access else (entry.get("ProcessGuid") or entry.get("ProcessGUID"))),
                 parent_process_guid=_optional_text(entry.get("ParentProcessGuid")),
                 pid=_optional_text(pid),
                 parent_pid=_optional_text(parent_pid),

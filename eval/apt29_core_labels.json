@@ -1,0 +1,13 @@
+{
+  "dataset": "apt29_day1",
+  "revision": "d9d40ef123d2c87d5d3df28c96bcab4f0faccc87",
+  "scope": "Partial, source-inspected core events from a known emulation. All other events remain UNKNOWN, not benign. Not independent human ground truth or complete attack-log labels.",
+  "annotation_basis": "Selected by inspecting original event fields, before reviewing the new report: remote Invoke-Command, matching wsmprovhost process, PSEXESVC installation and service process creation. No predictions are used to choose IDs.",
+  "prefix": "otrf:apt29_evals_day1_manual_2020-05-01225525.json:",
+  "steps": [
+    {"name": "remote PowerShell request", "lines": [90494], "event_ids": ["4104"], "contains": "Invoke-Command"},
+    {"name": "remote PowerShell host process", "lines": [90531], "event_ids": ["1"], "contains": "wsmprovhost.exe"},
+    {"name": "PsExec service installation", "lines": [94192, 95444, 96407, 102563], "event_ids": ["7045"], "contains": "PSEXESVC"},
+    {"name": "PsExec service execution", "lines": [94038, 95250, 96219, 102363], "event_ids": ["1"], "contains": "PSEXESVC"}
+  ]
+}

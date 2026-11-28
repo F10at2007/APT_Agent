@@ -87,6 +87,13 @@ def _report_lines(report: AttackChainReport, heading: str) -> list[str]:
                 "",
             ]
         )
+    if report.observations:
+        lines.extend([f"{heading} 调查观察（未确认为攻击）", ""])
+        for observed in report.observations:
+            lines.extend([f"{heading}# {observed.step_index}. {_text(observed.stage)}", "",
+                f"- 代表记录时间 · {_text(observed.timestamp)}",f"- 代表记录主机 · {_text(observed.host)}",
+                '- 观察日志 ID · '+', '.join(_log_reference(key) for key in observed.supporting_log_ids),
+                '',_text(observed.description),''])
     lines.extend([f"{heading} 未验证假设", ""])
     if report.unverified_hypotheses:
         lines.extend(f"- {_text(item)}" for item in report.unverified_hypotheses)
@@ -140,7 +147,7 @@ def render_multi_report(batch: MultiIncidentReport) -> str:
                              f"{_log_reference(alert.matched_log_id)} · 折叠 {item.duplicate_count} 条")
         lines.extend(["", *_report_lines(incident.report, "###")])
     for assessment in [*batch.dismissed_clusters, *batch.inconclusive_clusters]:
-        lines.extend(["", f"## 候选簇 {assessment.cluster_id}", "", *_summary_lines(assessment.report)])
+        lines.extend(["", f"## 候选簇 {assessment.cluster_id}", "", *_report_lines(assessment.report,'###')])
     return "\n".join(lines) + "\n"
 
 
@@ -149,6 +156,19 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("必须是正整数")
     return number
+
+
+def _preserve_failure_trace(agent: APTHunterAgent | None, path: Path | None, error: Exception) -> None:
+    if agent is None or path is None:
+        return
+    failure_path = path.with_name(path.stem + ".failure" + path.suffix)
+    try:
+        failure_path.write_text(json.dumps(
+            dict(agent.trace, failure={"error_type": type(error).__name__}), ensure_ascii=False, indent=2,
+        ) + "\n", encoding="utf-8")
+        print(f"Failure trace saved: {failure_path}", file=sys.stderr)
+    except OSError:
+        print("Could not save failure trace", file=sys.stderr)
 
 
 def _baseline_alerts(engine: LogEngine, existing: list[InitialAlert], limit: int) -> list[InitialAlert]:
@@ -189,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    agent = None
+    trace_path = None
     try:
         settings = Settings.load(None) if args.no_env_file else Settings.load()
         report_path = args.output.with_suffix(".json")
@@ -228,10 +250,12 @@ def main(argv: list[str] | None = None) -> int:
         trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"报告已生成：{args.output.resolve()}")
     except (APIError, httpx.TransportError, IncompleteStreamError) as exc:
+        _preserve_failure_trace(agent, trace_path, exc)
         status = f" (HTTP {exc.status_code})" if isinstance(exc, APIStatusError) else ""
         print(f"Model request failed: {type(exc).__name__}{status}", file=sys.stderr)
         return 1
     except (ValueError, OSError, duckdb.Error) as exc:
+        _preserve_failure_trace(agent, trace_path, exc)
         print(f"运行失败：{exc}", file=sys.stderr)
         return 1
     return 0

@@ -327,6 +327,8 @@ def _merge(investigations: list[_Investigation]) -> tuple[list[IncidentReport], 
                     item.report.verdict_rationale for item in sources if item.report.verdict_rationale
                 )) or None,
                 timeline=_merge_nodes((node for item in sources for node in item.report.timeline), evidence),
+                observations=[node.model_copy(update={'step_index':index}) for index,node in enumerate(
+                    (node for item in sources for node in item.report.observations),1)],
                 affected_hosts=list(dict.fromkeys(host for item in sources for host in item.report.affected_hosts)),
                 unverified_hypotheses=list(dict.fromkeys(
                     value for item in sources for value in item.report.unverified_hypotheses

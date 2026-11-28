@@ -1,0 +1,11 @@
+{
+  "dataset": "empire_mimikatz_logonpasswords",
+  "revision": "d9d40ef123d2c87d5d3df28c96bcab4f0faccc87",
+  "scope": "One source-inspected positive anchor in a known emulation. Remaining records UNKNOWN. Not independent full ground truth or precision evidence.",
+  "annotation_basis": "Existing pinned Sysmon 10 rule anchor, established before this fresh policy investigation; TargetImage is system LSASS, source is PowerShell. No new output used for label choice.",
+  "prefix": "otrf:empire_mimikatz_logonpasswords_2020-08-07103224.json:",
+  "steps": [
+    {"name": "PowerShell access to system LSASS", "lines": [2451], "event_ids": ["10"], "contains": "lsass.exe"}
+  ],
+  "negative_lines": []
+}

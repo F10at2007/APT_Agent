@@ -5,9 +5,31 @@ import unittest
 from support import record, settings, write_logs
 from src.agent import APTHunterAgent, TOOL_TEXT_LIMIT
 from src.log_engine import LogEngine
+from src.schema import LogRecord
 
 
 class AgentContextTests(unittest.TestCase):
+    def test_compact_packet_preserves_evidence_and_requested_raw_without_drafts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [record('raw-requested', raw_msg='original payload'), record('structured-only', raw_msg='not requested')]
+            with LogEngine(write_logs(directory, rows)) as engine:
+                agent = APTHunterAgent(engine, settings(directory))
+                agent._tool_trace = [{'tool': 'get_logs_by_ids', 'arguments': {'log_ids': ['raw-requested']}}]
+                evidence = {row['log_id']: LogRecord.model_validate(row) for row in rows}
+                messages = [{'role': 'system', 'content': 'investigation policy'},
+                            {'role': 'user', 'content': 'alert'},
+                            {'role': 'assistant', 'content': 'UNVERIFIED_DRAFT'*1000},
+                            {'role': 'tool', 'content': json.dumps({'groups': {'host': [{'host': 'host-a', 'count': 2}]}})}]
+                packet = agent._report_context(messages, evidence)
+                data = json.loads(packet[-1]['content'])
+                by_id = {row['log_id']: row for row in data['records']}
+                self.assertEqual(set(by_id), set(evidence))
+                self.assertEqual(by_id['raw-requested']['raw_msg'], 'original payload')
+                self.assertNotIn('raw_msg', by_id['structured-only'])
+                self.assertNotIn('UNVERIFIED_DRAFT', json.dumps(packet))
+                self.assertEqual(data['aggregates'][0]['host'][0]['count'], 2)
+                self.assertLess(agent.trace['report_context']['packet_bytes'], agent.trace['report_context']['history_bytes'])
+
     def test_summary_then_raw_and_dedup_keep_full_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             raw = "x" * 40_000

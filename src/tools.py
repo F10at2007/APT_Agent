@@ -85,8 +85,31 @@ class LogIdArguments(StrictModel):
     log_id: NonEmptyStr
 
 
+class SessionArguments(FilterArguments):
+    log_id: NonEmptyStr
+    window_minutes: int = Field(default=5, ge=1, le=60)
+    offset: int = Field(default=0, ge=0)
+
+
+class ExecutionContextArguments(StrictModel):
+    log_id: NonEmptyStr
+    history_minutes: int = Field(default=1440, ge=1, le=10080)
+    exclusion_minutes: int = Field(default=5, ge=0, le=10079)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class MemoryTargetArguments(StrictModel):
+    log_id: NonEmptyStr
+    lookback_minutes: int = Field(default=1440, ge=1, le=10080)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class BatchLogIdArguments(StrictModel):
     log_ids: list[NonEmptyStr] = Field(min_length=1, max_length=MAX_QUERY_LIMIT)
+
+
+class ActionEvidenceArguments(BatchLogIdArguments):
+    limit: int = Field(default=100,ge=1,le=MAX_QUERY_LIMIT)
 
 
 RAW_LOG_TOOLS = frozenset({"get_log_by_id", "get_logs_by_ids"})
@@ -96,6 +119,18 @@ QUERY_SIZE_GUIDANCE = (
 )
 
 TOOL_DEFINITIONS: dict[str, tuple[type[StrictModel], str]] = {
+    "get_action_evidence": (ActionEvidenceArguments,
+        "Find exact cross-channel process/service counterparts of known log IDs, including possible conflicting matches. "
+        "Scans a bounded local neighborhood and returns complete identity matches or an error, never a truncated uniqueness claim. "
+        "A match does not establish maliciousness; use only after reviewing the action."),
+    "get_memory_target": (MemoryTargetArguments,
+        "For an actual comsvcs MiniDump process log_id, retrieve target PID creation/termination records and same-caller "
+        "Sysmon 10 access evidence. Resolves observed process identity without guessing PID 768 is LSASS. "
+        "Target process creation and termination are context, not automatically attack records. Commands are never executed."),
+    "inspect_execution": (ExecutionContextArguments,
+        "Inspect one observed process: decode PowerShell EncodedCommand without execution and count prior Sysmon creations "
+        "with the same host, image, parent and account, excluding the incident window. "
+        "No automatic benign/malicious verdict. Sample IDs must be fetched before citation."),
     "summarize_logs": (
         RangeArguments, "Count logs by channel, host, event ID, process and destination IP. "
         "Call without filters on the first step to discover all hosts and channels (Sysmon, Security, System).",
@@ -119,6 +154,8 @@ TOOL_DEFINITIONS: dict[str, tuple[type[StrictModel], str]] = {
         "Fetch the records by ID to inspect and cite them.",
     ),
     "get_log_by_id": (LogIdArguments, "Retrieve raw text for one exact log_id."),
+    "get_logon_session": (SessionArguments, "Find Security records with the anchor's same host, non-system logon ID and account SID. "
+                          "Use 4624/4697/5140/5145 anchors to trace a session. Session membership alone does not prove maliciousness."),
     "get_logs_by_ids": (BatchLogIdArguments, "Retrieve raw text for a batch of exact log IDs."),
 }
 

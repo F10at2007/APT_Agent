@@ -1,0 +1,16 @@
+{
+  "dataset": "empire_smbexec",
+  "revision": "d9d40ef123d2c87d5d3df28c96bcab4f0faccc87",
+  "scope": "Exploratory, source-inspected partial labels from a public emulation. Not independent human ground truth. Normal diagnostic process references are explicitly identified; all unreviewed events remain UNKNOWN.",
+  "annotation_basis": "Before model investigation, original records show a service launching encoded PowerShell on WORKSTATION6, its execution/script block, and child whoami. WORKSTATION5 Azure guest diagnostics are separate from this chain. No predictions used to choose IDs.",
+  "prefix": "otrf:empire_smbexec_dcerpc_smb_svcctl_2020-09-20025716.json:",
+  "steps": [
+    {"name": "service-launched command", "lines": [772], "event_ids": ["1"], "contains": "services.exe"},
+    {"name": "encoded PowerShell execution", "lines": [1029], "event_ids": ["1"], "contains": "powershell"},
+    {"name": "remote service installation", "lines": [1088], "event_ids": ["7045"], "contains": "PGUJLOAKFQFVOMHGFQPX"},
+    {"name": "script execution", "lines": [1077], "event_ids": ["4104"], "contains": "DownloadData"},
+    {"name": "account discovery", "lines": [5743], "event_ids": ["1"], "contains": "whoami.exe"}
+  ],
+  "negative_lines": [773, 777, 5211, 5227],
+  "negative_basis": "Cloud guest log collection process tree, rooted at Azure WaAppAgent/CollectGuestLogs on a different host; no connection to the observed service/PowerShell chain. Analyst interpretation, not an official dataset label."
+}

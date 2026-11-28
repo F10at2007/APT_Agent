@@ -11,6 +11,24 @@ from src.schema import AttackChainReport, MultiIncidentReport
 
 
 class RenderTests(unittest.TestCase):
+    def test_failure_trace_is_saved_without_overwriting_previous_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            row = record('anchor', event_id='1', process_name='task.exe', parent_process='services.exe')
+            logs = write_logs(directory, [row])
+            output = Path(directory)/'report.md'
+            successful = output.with_suffix('.trace.json')
+            successful.write_text('{"previous":true}', encoding='utf-8')
+            agent = Mock()
+            agent.trace = {'model_requests': [{'phase': 'finalize'}], 'finalize_attempts': [{'content': 'invalid'}]}
+            agent.run.side_effect = ValueError('Report invalid')
+            with patch('main.Settings.load', return_value=settings(directory)), patch('main.APTHunterAgent', return_value=agent):
+                status = main.main(['--log-path', str(logs), '--output', str(output)])
+            self.assertEqual(status, 1)
+            self.assertEqual(json.loads(successful.read_text()), {'previous': True})
+            failure = json.loads((Path(directory)/'report.trace.failure.json').read_text(encoding='utf-8'))
+            self.assertEqual(failure['failure']['error_type'], 'ValueError')
+            self.assertEqual(failure['finalize_attempts'][0]['content'], 'invalid')
+
     def test_no_sigma_match_promotes_baseline_candidate_to_investigation(self):
         with tempfile.TemporaryDirectory() as directory:
             row = record("rare", event_id="1", process_name="task.exe", parent_process="services.exe")

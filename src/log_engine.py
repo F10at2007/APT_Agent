@@ -60,10 +60,12 @@ class LogPredicate:
 
 
 class LogEngine:
-    def __init__(self, log_path: str | Path, *, max_query_limit: int = MAX_QUERY_LIMIT) -> None:
+    def __init__(self, log_path: str | Path, *, max_query_limit: int = MAX_QUERY_LIMIT,
+                 recover_sysmon_source: bool = True) -> None:
         if not 1 <= max_query_limit <= MAX_QUERY_LIMIT:
             raise ValueError(f"max_query_limit must be between 1 and {MAX_QUERY_LIMIT}")
         self.max_query_limit = max_query_limit
+        self.data_view_version=2 if recover_sysmon_source else 1
         path = Path(log_path).resolve()
         files = self._log_files(path)
         self._connection = duckdb.connect(":memory:")
@@ -99,6 +101,37 @@ class LogEngine:
             f"FROM read_ndjson(?, columns = {{{columns}}})",
             [[str(path) for path in files]],
         )
+        if self.data_view_version>=2:
+            self._connection.execute("""UPDATE logs SET
+                image=coalesce(image,json_extract_string(TRY_CAST(raw_msg AS JSON),'$.SourceImage')),
+                process_guid=coalesce(process_guid,json_extract_string(TRY_CAST(raw_msg AS JSON),'$.SourceProcessGuid'),
+                    json_extract_string(TRY_CAST(raw_msg AS JSON),'$.SourceProcessGUID')),
+                pid=coalesce(pid,json_extract_string(TRY_CAST(raw_msg AS JSON),'$.SourceProcessId')),
+                process_name=coalesce(process_name,regexp_extract(
+                    json_extract_string(TRY_CAST(raw_msg AS JSON),'$.SourceImage'),'[^\\\\/]+$',0))
+                WHERE lower(channel)='microsoft-windows-sysmon/operational' AND event_id IN ('8','10')""")
+        # Older normalized corpora retain these fields only in the original
+        # Windows audit JSON. Recover identity without changing evidence IDs.
+        self._connection.execute("""
+            UPDATE logs SET
+              logon_id = coalesce(logon_id, CASE WHEN event_id IN ('4624','4634') OR
+                (event_id = '4688' AND TRY_CAST(json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetLogonId') AS UBIGINT) > 0)
+                THEN json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetLogonId')
+                ELSE json_extract_string(TRY_CAST(raw_msg AS JSON), '$.SubjectLogonId') END),
+              user_sid = coalesce(user_sid, CASE WHEN event_id IN ('4624','4634') OR
+                (event_id = '4688' AND TRY_CAST(json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetLogonId') AS UBIGINT) > 0)
+                THEN json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetUserSid')
+                ELSE json_extract_string(TRY_CAST(raw_msg AS JSON), '$.SubjectUserSid') END),
+              logon_type = coalesce(logon_type, json_extract_string(TRY_CAST(raw_msg AS JSON), '$.LogonType')),
+              logon_role = coalesce(logon_role, CASE WHEN event_id IN ('4624','4634') OR
+                (event_id = '4688' AND TRY_CAST(json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetLogonId') AS UBIGINT) > 0)
+                THEN 'target' ELSE 'subject' END),
+              session_user = coalesce(session_user, CASE WHEN event_id IN ('4624','4634') OR
+                (event_id = '4688' AND TRY_CAST(json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetLogonId') AS UBIGINT) > 0)
+                THEN json_extract_string(TRY_CAST(raw_msg AS JSON), '$.TargetUserName')
+                ELSE json_extract_string(TRY_CAST(raw_msg AS JSON), '$.SubjectUserName') END)
+            WHERE lower(channel) = 'security' AND event_id IN ('4624','4634','4647','4688','4697','5140','5145')
+        """)
         invalid = self._connection.execute(
             """SELECT log_id FROM logs
             WHERE coalesce(trim(log_id), '') = '' OR log_id <> trim(log_id)
@@ -235,6 +268,36 @@ class LogEngine:
                 params.append(value)
         return self._query(" AND ".join(conditions) or "TRUE", params, self._page_limit(limit, offset), offset)
 
+    def get_logon_session(
+        self, log_id: str, window_minutes: int = 5, *, offset: int = 0, limit: int | None = None,
+        event_ids: list[str] | None = None, exclude_event_ids: list[str] | None = None,
+    ) -> list[LogRow]:
+        """Find audit evidence with the same host, non-system LUID and account SID.
+
+        Session membership is a correlation lead, not an attack classification.
+        A mandatory bounded window limits LUID reuse across reboots.
+        """
+        if not 1 <= window_minutes <= 60:
+            raise ValueError('window_minutes must be between 1 and 60')
+        rows = self.get_log_by_id(log_id)
+        if not rows:
+            raise ValueError('Unknown session anchor log_id')
+        anchor = rows[0]
+        luid = anchor.get('logon_id') or ''
+        try:
+            number = int(luid, 16 if luid.lower().startswith('0x') else 10)
+        except ValueError:
+            raise ValueError('Anchor has no valid audit logon ID') from None
+        sid = anchor.get('user_sid')
+        if number <= 0 or number in {0x3e7,0x3e4,0x3e5} or (sid or '').upper() in {'','-','S-1-0-0','S-1-5-18','S-1-5-19','S-1-5-20'}:
+            raise ValueError('Anchor requires a non-system logon ID and account SID')
+        center = parse_timestamp(anchor['timestamp'])
+        conditions, params = self._filters(anchor['host'], (center-timedelta(minutes=window_minutes)).isoformat(),
+            (center+timedelta(minutes=window_minutes)).isoformat(), event_ids, exclude_event_ids)
+        conditions.extend(["lower(channel) = 'security'", 'TRY_CAST(logon_id AS UBIGINT) = ?', 'user_sid = ?'])
+        params.extend([number,sid])
+        return self._query(' AND '.join(conditions), params, self._page_limit(limit, offset), offset)
+
     def correlate_network_flow(
         self, *, src_ip: str | None = None, dst_ip: str | None = None,
         network_uid: str | None = None, src_port: str | None = None, dst_port: str | None = None,
@@ -364,6 +427,19 @@ class LogEngine:
             fields = [col[0] if col[0] != "n" else "count" for col in cursor.description]
             groups[name] = [dict(zip(fields, row)) for row in cursor.fetchall()]
         return groups
+
+    def inspect_execution(self, log_id: str, history_minutes: int = 1440,
+                          exclusion_minutes: int = 5, limit: int = 5) -> dict:
+        from .execution_context import inspect_execution
+        return inspect_execution(self, log_id, history_minutes, exclusion_minutes, limit)
+
+    def get_memory_target(self, log_id: str, lookback_minutes: int = 1440, limit: int = 20) -> list[LogRow]:
+        from .memory_evidence import memory_target_records
+        return memory_target_records(self, log_id, lookback_minutes, limit)
+
+    def get_action_evidence(self, log_ids: list[str], limit: int = 100) -> list[LogRow]:
+        from .action_lookup import get_action_evidence
+        return get_action_evidence(self,log_ids,limit)
 
     def get_process_tree(
         self, host: str, process_name: str | None = None, limit: int | None = None,

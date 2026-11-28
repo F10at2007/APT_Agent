@@ -54,6 +54,25 @@
     "max_validation_retries": 1
   },
   {
+    "id": "empire_smbexec",
+    "log_path": "data/logs/otrf_empire_smbexec.jsonl",
+    "report_path": "eval/results/report_empire_smbexec.json",
+    "alert_path": "eval/fixtures/smbexec_alert.json",
+    "rule_name": "Encoded PowerShell Execution Review",
+    "anchor_log_id": "otrf:empire_smbexec_dcerpc_smb_svcctl_2020-09-20025716.json:1029",
+    "expected_hosts": ["WORKSTATION6.theshire.local"],
+    "expected_entities": ["powershell", "whoami", "PGUJLOAKFQFVOMHGFQPX"],
+    "expected_channels": ["Microsoft-Windows-Sysmon/Operational", "Microsoft-Windows-PowerShell/Operational", "System"],
+    "expected_events": [
+      {"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": "1"},
+      {"channel": "Microsoft-Windows-PowerShell/Operational", "event_id": "4104"},
+      {"channel": "System", "event_id": "7045"}
+    ],
+    "expected_mitre": [["T1059.001"], ["T1569.002"], ["T1033"]],
+    "expected_tactics": ["TA0002", "TA0007"],
+    "max_validation_retries": 1
+  },
+  {
     "id": "benign_ops",
     "log_path": "eval/fixtures/benign_ops.jsonl",
     "report_path": "eval/results/report_benign_ops.json",
