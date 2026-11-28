@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx
 from openai import APIConnectionError, BadRequestError, RateLimitError
 from openai.types.chat import ChatCompletionChunk
+from pydantic import SecretStr
 
 from support import completion, node, record, report_data, settings, write_logs
 from src.agent import APTHunterAgent, _assistant_turn
@@ -25,6 +26,27 @@ class AgentResilienceTests(unittest.TestCase):
         self.evidence = {row["log_id"]: LogRecord.model_validate(row) for row in self.rows}
         engine = self.enterContext(LogEngine(write_logs(directory, self.rows)))
         self.agent = APTHunterAgent(engine, settings(directory))
+
+    def test_provider_session_headers_are_scoped_to_each_opencode_investigation(self):
+        for base_url, needs_session in (
+            ("https://opencode.ai/inference/go/openai/v1", True),
+            ("https://example.invalid/v1", False),
+        ):
+            configured = self.agent.settings.model_copy(update={
+                "base_url": base_url, "api_key": SecretStr("test-key"),
+            })
+            agent = APTHunterAgent(self.agent.tools.log_engine, configured)
+            with patch("src.agent.OpenAI") as factory, patch.object(agent, "_investigate") as investigate:
+                for _ in range(2):
+                    agent._run_with_configured_client([], {}, set(), set())
+                self.assertEqual(investigate.call_count, 2)
+                headers = [call.kwargs["default_headers"] for call in factory.call_args_list]
+                self.assertTrue(all(item["User-Agent"] == "apt-hunter-agent/0.1" for item in headers))
+                if needs_session:
+                    self.assertTrue(all(item.get("x-opencode-session") for item in headers))
+                    self.assertNotEqual(headers[0]["x-opencode-session"], headers[1]["x-opencode-session"])
+                else:
+                    self.assertTrue(all("x-opencode-session" not in item for item in headers))
 
     def test_stream_aggregates_interleaved_tool_calls_and_terminal_usage(self):
         def chunk(delta, finish=None):

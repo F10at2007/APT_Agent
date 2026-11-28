@@ -37,6 +37,7 @@ class ProcessTreeArguments(FilterArguments):
     process_guid: NonEmptyStr | None = None
     pid: NonEmptyStr | None = None
     process_name: NonEmptyStr | None = None
+    center_time: Timestamp | None = Field(default=None, description="Anchor time for PID lookups; required for GUID-less or reused PIDs")
 
 
 class SearchArguments(RangeArguments):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
@@ -23,6 +23,7 @@ QueryParam = SQLValue | datetime | list[str]
 Direction = Literal["before", "after", "around"]
 MAX_QUERY_LIMIT = 100
 PROCESS_TREE_DEPTH = 8
+PID_FALLBACK_WINDOW = timedelta(minutes=5)
 SELECT_LOG_FIELDS = ", ".join(f'"{field}"' for field in LOG_FIELDS)
 STRUCTURED_LOG_FIELDS = ", ".join(f'"{field}"' for field in LOG_FIELDS if field != "raw_msg")
 SUMMARY_FIELDS = ("channel", "host", "event_id", "process_name", "dst_ip")
@@ -367,6 +368,7 @@ class LogEngine:
     def get_process_tree(
         self, host: str, process_name: str | None = None, limit: int | None = None,
         *, process_guid: str | None = None, pid: str | None = None,
+        center_time: str | None = None,
         event_ids: list[str] | None = None, exclude_event_ids: list[str] | None = None,
     ) -> list[LogRow]:
         size = self._page_limit(limit)
@@ -384,16 +386,40 @@ class LogEngine:
                 field, value, fallback = "process_name", process_name, "parent_process"
             else:
                 raise ValueError("provide process_guid, pid, or process_name")
+            selector = (f"TRY_CAST({field} AS BIGINT) = TRY_CAST(? AS BIGINT)" if pid
+                        else f"lower({field}) = lower(?)")
             seeds = {
                 guid for (guid,) in self._connection.execute(
                     f"SELECT DISTINCT lower(process_guid) FROM logs "
-                    f"WHERE host = ? AND lower({field}) = lower(?) AND process_guid <> ''",
+                    f"WHERE host = ? AND {selector} AND process_guid <> ''",
                     [host, value],
                 ).fetchall()
             }
+            if pid and len(seeds) > 1 and center_time is None:
+                raise ValueError("PID maps to multiple process instances; provide process_guid or center_time")
+            if pid and center_time is not None:
+                center = parse_timestamp(center_time)
+                if len(seeds) > 1:
+                    # Pick the process instance last observed at/before the anchor.
+                    # Future instances are considered only if no preceding observation exists.
+                    nearest = self._connection.execute(
+                        """SELECT lower(process_guid) FROM logs WHERE host = ?
+                           AND TRY_CAST(pid AS BIGINT) = TRY_CAST(? AS BIGINT) AND process_guid <> ''
+                           ORDER BY CASE WHEN event_time <= ? THEN 0 ELSE 1 END,
+                                    abs(epoch(event_time) - epoch(?::TIMESTAMPTZ)), log_id LIMIT 1""",
+                        [host, pid, center, center],
+                    ).fetchone()
+                    seeds = {nearest[0]} if nearest else set()
+                conditions.extend(["event_time >= ?", "event_time <= ?"])
+                params.extend([center - PID_FALLBACK_WINDOW, center + PID_FALLBACK_WINDOW])
+                where = " AND ".join(conditions)
             if not seeds:
+                if pid and center_time is None:
+                    raise ValueError("GUID-less PID lookup requires center_time to bound PID reuse")
+                fallback_selector = (f"TRY_CAST({fallback} AS BIGINT) = TRY_CAST(? AS BIGINT)" if pid
+                                     else f"lower({fallback}) = lower(?)")
                 return self._query(
-                    f"{where} AND (lower({field}) = lower(?) OR lower({fallback}) = lower(?))",
+                    f"{where} AND ({selector} OR {fallback_selector})",
                     [*params, value, value], size,
                 )
 
@@ -414,29 +440,54 @@ class LogEngine:
                 visited.update(frontier)
             related.update(visited)
         related_guids = sorted(related)
-        related_pids = {
-            value for (value,) in self._connection.execute(
-                "SELECT DISTINCT lower(pid) FROM logs WHERE host = ? "
-                "AND lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) AND pid <> ''",
-                [host, related_guids],
-            ).fetchall()
-        }
-        if pid:
-            related_pids.add(pid.lower())
-        # Security 4688 can encode the same PID in hex that Sysmon stores in decimal.
-        for value in tuple(related_pids):
-            try:
-                number = int(value, 16 if value.startswith("0x") else 10)
-            except ValueError:
-                continue
-            related_pids.update((str(number), hex(number)))
-        pids = sorted(related_pids)
+        pid_predicate = self._pid_instance_predicate(host, related_guids)
         return self._query(
             f"{where} AND (lower(process_guid) IN (SELECT unnest(?::VARCHAR[])) "
-            "OR (coalesce(process_guid, '') = '' AND (lower(pid) IN (SELECT unnest(?::VARCHAR[])) "
-            "OR lower(parent_pid) IN (SELECT unnest(?::VARCHAR[])))))",
-            [*params, related_guids, pids, pids], size,
+            f"OR (coalesce(process_guid, '') = '' AND ({pid_predicate.clause})))",
+            [*params, related_guids, *pid_predicate.params], size,
         )
+
+    def _pid_instance_predicate(self, host: str, guids: list[str]) -> LogPredicate:
+        """Bridge GUID-less events only inside the observed process lifetime.
+
+        Missing termination is bounded by the next creation reusing the PID, or
+        five minutes past the last GUID-bearing observation when neither exists.
+        Source timestamps may differ by up to five seconds across channels.
+        """
+        cursor = self._connection.execute(
+            """SELECT lower(process_guid), TRY_CAST(pid AS BIGINT) AS process_id,
+                      epoch_us(min(event_time)), epoch_us(max(event_time)),
+                      epoch_us(min(event_time) FILTER (WHERE event_id = '5'))
+               FROM logs WHERE host = ? AND lower(process_guid) IN (SELECT unnest(?::VARCHAR[]))
+                 AND TRY_CAST(pid AS BIGINT) > 0 GROUP BY lower(process_guid), process_id""",
+            [host, guids],
+        )
+        predicates, params = [], []
+        for guid, number, first, last, termination in cursor.fetchall():
+            first = datetime.fromtimestamp(first / 1_000_000, timezone.utc)
+            last = datetime.fromtimestamp(last / 1_000_000, timezone.utc)
+            if termination is not None:
+                termination = datetime.fromtimestamp(termination / 1_000_000, timezone.utc)
+            next_creation = self._connection.execute(
+                """SELECT epoch_us(min(event_time)) FROM logs WHERE host = ? AND TRY_CAST(pid AS BIGINT) = ?
+                   AND event_time > ? AND (
+                     (event_id = '1' AND lower(process_guid) <> ?)
+                     OR (event_id = '4688' AND lower(channel) = 'security'))""",
+                [host, number, first + timedelta(seconds=5), guid],
+            ).fetchone()[0]
+            if next_creation is not None:
+                next_creation = datetime.fromtimestamp(next_creation / 1_000_000, timezone.utc)
+            end = termination + timedelta(seconds=5) if termination else (
+                next_creation if next_creation else last + PID_FALLBACK_WINDOW
+            )
+            if next_creation:
+                end = min(end, next_creation - timedelta(seconds=5))
+            predicates.append(
+                "((TRY_CAST(pid AS BIGINT) = ? OR TRY_CAST(parent_pid AS BIGINT) = ?) "
+                "AND event_time BETWEEN ? AND ?)"
+            )
+            params.extend((number, number, first - timedelta(seconds=5), end))
+        return LogPredicate(" OR ".join(predicates) or "FALSE", params)
 
     def summarize_logs(
         self, host: str | None = None, start_time: str | None = None,

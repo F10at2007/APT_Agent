@@ -121,7 +121,40 @@ class LogEngineTests(unittest.TestCase):
                 rows = engine.get_process_tree("host-a", **selector)
                 self.assertEqual({row["log_id"] for row in rows}, expected)
         rows = engine.get_process_tree("host-a", process_guid="B", pid="100")
-        self.assertEqual({row["log_id"] for row in rows}, expected | {"security-requested"})
+        # A GUID remains authoritative; an extra PID must not inject unrelated evidence.
+        self.assertEqual({row["log_id"] for row in rows}, expected)
+
+    def test_process_tree_pid_reuse_termination_and_bounded_missing_lifetime(self):
+        engine = self.engine([
+            record("creation", "2025-01-01T00:00:00Z", event_id="1", process_guid="A", pid="42"),
+            record("duplicate-creation", "2025-01-01T00:00:02Z", channel="Security", event_id="4688", pid="0x2a"),
+            record("child", "2025-01-01T00:00:30Z", channel="Security", event_id="4688", parent_pid="42", pid="88"),
+            record("end", "2025-01-01T00:01:00Z", event_id="5", process_guid="A", pid="42"),
+            record("reused", "2025-01-02T00:00:00Z", channel="Security", event_id="4688", pid="42"),
+            record("no-end", "2025-01-01T00:00:00Z", event_id="1", process_guid="B", pid="100"),
+            record("new-instance", "2025-01-01T00:01:00Z", event_id="1", process_guid="C", pid="100"),
+            record("new-security", "2025-01-01T00:01:01Z", channel="Security", event_id="4688", pid="100"),
+            record("unknown-end", "2025-01-01T00:00:00Z", event_id="1", process_guid="D", pid="200"),
+            record("late", "2025-01-02T00:00:00Z", channel="Security", event_id="4688", parent_pid="200"),
+        ])
+        self.assertEqual({r["log_id"] for r in engine.get_process_tree("host-a", process_guid="A")},
+                         {"creation", "duplicate-creation", "child", "end"})
+        self.assertEqual([r["log_id"] for r in engine.get_process_tree("host-a", process_guid="B")], ["no-end"])
+        self.assertEqual([r["log_id"] for r in engine.get_process_tree("host-a", process_guid="D")], ["unknown-end"])
+        with self.assertRaisesRegex(ValueError, "multiple process instances"):
+            engine.get_process_tree("host-a", pid="100")
+        rows = engine.get_process_tree("host-a", pid="100", center_time="2025-01-01T00:00:00Z")
+        self.assertEqual([row["log_id"] for row in rows], ["no-end"])
+
+    def test_guidless_pid_requires_anchor_time(self):
+        engine = self.engine([
+            record("first", "2025-01-01T00:00:00Z", event_id="4688", pid="0x2a"),
+            record("reused", "2025-01-02T00:00:00Z", event_id="4688", pid="42"),
+        ])
+        with self.assertRaisesRegex(ValueError, "requires center_time"):
+            engine.get_process_tree("host-a", pid="42")
+        rows = engine.get_process_tree("host-a", pid="42", center_time="2025-01-01T00:00:00Z")
+        self.assertEqual([row["log_id"] for row in rows], ["first"])
 
     def test_process_tree_event_filters_preserve_guid_expansion(self):
         tools = LogTools(self.engine([

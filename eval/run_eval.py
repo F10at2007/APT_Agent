@@ -108,6 +108,7 @@ class Score:
     validation_retries: int
     request_retries: int
     issues: list[str]
+    attack_log_metric: str = "coverage_proxy"
 
 
 def resolve_alert(case: Case, engine: LogEngine) -> InitialAlert:
@@ -331,6 +332,7 @@ def score_report(case: Case, engine: LogEngine, report: AttackChainReport, trace
         validation_retries=validation_retries,
         request_retries=sum(request.error_type is not None for request in trace.model_requests),
         issues=issues,
+        attack_log_metric="exact_f1" if case.expected_attack_log_ids is not None else "coverage_proxy",
     )
 
 
@@ -400,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"| Summary ({len(scores)}/{len(cases)} scored) | — | {values} | {average:.2f} | {seconds:.2f} | {tokens} | "
               f"{validation} | {retries} | {passed}/{len(cases)} |")
     for case_id, score in scores.items():
+        if score.attack_log_metric == "coverage_proxy":
+            print(f"[{case_id}] Attack-log score is a coverage proxy: complete attack-log labels are not available.")
         for issue in score.issues:
             print(f"[{case_id}] {issue}")
         if score.extra_mitre:

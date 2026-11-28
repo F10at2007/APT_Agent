@@ -16,9 +16,10 @@ from src.schema import LogRecord
 
 DATASET = "covenant_sc_query_dcerpc_smb_svcctl"
 OTRF_ROOT = "https://raw.githubusercontent.com/OTRF/Security-Datasets/"
-DATASET_URL = OTRF_ROOT + f"master/datasets/atomic/windows/lateral_movement/host/{DATASET}.zip"
 # Anchor IDs include archive member names and line numbers. Pin new samples to the verified revision.
-BENCHMARK_ROOT = OTRF_ROOT + "d9d40ef123d2c87d5d3df28c96bcab4f0faccc87/datasets/"
+DATASET_REVISION = "d9d40ef123d2c87d5d3df28c96bcab4f0faccc87"
+BENCHMARK_ROOT = OTRF_ROOT + DATASET_REVISION + "/datasets/"
+DATASET_URL = BENCHMARK_ROOT + f"atomic/windows/lateral_movement/host/{DATASET}.zip"
 DEFAULT_DATASET = "covenant_sc_query"
 DATASETS = {
     DEFAULT_DATASET: DATASET_URL,

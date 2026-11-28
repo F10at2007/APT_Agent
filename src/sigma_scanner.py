@@ -45,6 +45,54 @@ FIELD_MAP = {
 }
 MATCH_MODIFIERS = {"contains": ("%", "%"), "startswith": ("", "%"), "endswith": ("%", "")}
 CONDITION_TOKEN = re.compile(r"[\w.-]+\*?|[()]|\S")
+SYSMON_CHANNEL = "microsoft-windows-sysmon/operational"
+SOURCE_SERVICES = {
+    "sysmon": [SYSMON_CHANNEL], "security": ["security"], "system": ["system"],
+    "powershell": ["microsoft-windows-powershell/operational", "windows powershell"],
+    "powershell-classic": ["windows powershell"],
+}
+SOURCE_CATEGORIES = {
+    "process_creation": [(SYSMON_CHANNEL, "1"), ("security", "4688")],
+    "process_access": [(SYSMON_CHANNEL, "10")],
+    "network_connection": [(SYSMON_CHANNEL, "3")],
+    "dns_query": [(SYSMON_CHANNEL, "22")],
+    "file_event": [(SYSMON_CHANNEL, "11")],
+    "image_load": [(SYSMON_CHANNEL, "7")],
+    "registry_event": [(SYSMON_CHANNEL, event) for event in ("12", "13", "14")],
+    "pipe_created": [(SYSMON_CHANNEL, event) for event in ("17", "18")],
+    "ps_script": [("microsoft-windows-powershell/operational", "4104")],
+}
+
+
+def _compile_logsource(source: object) -> LogPredicate:
+    """Fail closed for unsupported sources rather than silently broaden a rule."""
+    if source is None:
+        return LogPredicate("TRUE", [])  # Legacy project rules without a source.
+    if not isinstance(source, dict) or not source:
+        raise ValueError("logsource must be a non-empty mapping")
+    if set(source) - {"product", "service", "category", "definition"}:
+        raise ValueError("unsupported logsource keys")
+    product = source.get("product", "windows")
+    if not isinstance(product, str) or product.casefold() != "windows":
+        raise ValueError(f"unsupported logsource product: {product!r}")
+    predicates = [LogPredicate(
+        "lower(channel) IN (SELECT unnest(?::VARCHAR[]))",
+        [[SYSMON_CHANNEL, "security", "system", "microsoft-windows-powershell/operational", "windows powershell"]],
+    )]
+    for field, mapping in (("service", SOURCE_SERVICES), ("category", SOURCE_CATEGORIES)):
+        if field not in source:
+            continue
+        value = source[field]
+        if not isinstance(value, str) or value.casefold() not in mapping:
+            raise ValueError(f"unsupported logsource {field}: {value!r}")
+        entries = mapping[value.casefold()]
+        if field == "service":
+            predicates.append(LogPredicate("lower(channel) IN (SELECT unnest(?::VARCHAR[]))", [entries]))
+        else:
+            predicates.append(_join("OR", [LogPredicate(
+                "(lower(channel) = ? AND event_id = ?)", [channel, event],
+            ) for channel, event in entries]))
+    return _join("AND", predicates)
 
 
 def _join(operator: str, predicates: list[LogPredicate]) -> LogPredicate:
@@ -207,7 +255,9 @@ class SigmaScanner:
                 for label, value in (("title", name), ("level", severity), ("description", summary)):
                     if not isinstance(value, str) or not value.strip():
                         raise ValueError(f"{label} must be a non-empty string")
-                selection = self._selection(rule.get("detection"))
+                selection = _join("AND", [
+                    _compile_logsource(rule.get("logsource")), self._selection(rule.get("detection")),
+                ])
             except (OSError, ValueError, yaml.YAMLError) as exc:
                 LOGGER.warning("跳过 Sigma 规则 %s：%s", path.name, exc)
                 continue

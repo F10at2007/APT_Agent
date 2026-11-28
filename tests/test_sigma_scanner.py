@@ -34,7 +34,7 @@ class SigmaScannerTests(unittest.TestCase):
             record("remote-script", **script),
             record("local-script", **(script | {"command_line": "Invoke-Command"})),
             record("wrong-channel", **(script | {"channel": "Security"})),
-            record("original", event_id="1", process_name="sc.exe"),
+            record("original", event_id="1", process_name="sc.exe", channel=sdclt["channel"]),
             record("sdclt", **sdclt),
             record("sdclt-other-parent", **(sdclt | {"parent_image": r"C:\Windows\explorer.exe"})),
             record("psexec", **service),
@@ -96,7 +96,7 @@ class SigmaScannerTests(unittest.TestCase):
             "condition": "selection",
         })
         data = [
-            record(f"{index:03d}", event_id="1", process_name="sc.exe",
+            record(f"{index:03d}", event_id="1", process_name="sc.exe", channel="Microsoft-Windows-Sysmon/Operational",
                    raw_msg=r'{"Image":"C:\\Windows\\SC.EXE"}', command_line="quote'_%!")
             for index in range(65)
         ]
@@ -129,3 +129,23 @@ class SigmaScannerTests(unittest.TestCase):
             self.rule({"selection": {"EventID": 1}, "condition": "selection OR 1=1"})
             with self.assertLogs("src.sigma_scanner", "WARNING"):
                 self.assertEqual(SigmaScanner(self.rules).scan(engine), [])
+
+    def test_logsource_filters_product_category_and_service(self):
+        rule = {"title": "Source scoped", "logsource": {"product": "windows", "category": "process_creation"},
+                "detection": {"selection": {"Image|endswith": "powershell.exe"}, "condition": "selection"}}
+        path = self.rules / "source.yml"
+        rows = [record("sysmon", event_id="1", channel="Microsoft-Windows-Sysmon/Operational", process_name="powershell.exe"),
+                record("security", event_id="4688", channel="Security", process_name="powershell.exe"),
+                record("wrong-source", event_id="1", channel="zeek/conn", process_name="powershell.exe"),
+                record("wrong-event", event_id="3", channel="Microsoft-Windows-Sysmon/Operational", process_name="powershell.exe")]
+        with LogEngine(write_logs(self.directory, rows)) as engine:
+            path.write_text(yaml.safe_dump(rule), encoding="utf-8")
+            self.assertEqual({a.matched_log_id for a in SigmaScanner(self.rules).scan(engine)}, {"sysmon", "security"})
+            rule["logsource"]["service"] = "security"
+            path.write_text(yaml.safe_dump(rule), encoding="utf-8")
+            self.assertEqual([a.matched_log_id for a in SigmaScanner(self.rules).scan(engine)], ["security"])
+            for source in ({"product": "linux"}, {"category": "unsupported"}, {"service": "unsupported"}):
+                rule["logsource"] = source
+                path.write_text(yaml.safe_dump(rule), encoding="utf-8")
+                with self.assertLogs("src.sigma_scanner", "WARNING"):
+                    self.assertEqual(SigmaScanner(self.rules).scan(engine), [])

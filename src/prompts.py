@@ -34,6 +34,8 @@ step_index 从 1 连续递增。affected_hosts 只能填写时间线上受证据
 良性运维填 verdict=benign，timeline 与 affected_hosts 均为 []，在 verdict_rationale 说明依据。证据不足填 inconclusive。
 证据证实恶意时填 malicious，时间线必须非空且至少一个节点填准确 tactic_id。尽量给关键节点标注与技术匹配的战术。
 同一动作可附 Sysmon、Security 和 Zeek 的直接佐证。不得引用无关背景活动。
+工具返回的记录默认只是调查候选；告警锚点、同进程记录与时间相邻记录均不自动属于攻击。
+提交前逐条筛选引用：直接支持已确认攻击动作的记录放入 supporting_log_ids；用于基线、良性解释和排除假设的上下文不得作为攻击日志提交。
 战术编号与名称：""" + "、".join(f"{key.value} {names[0]}" for key, names in TACTIC_NAMES.items()) + """。
 使用中文叙述。
 检索阶段证据充分且无需再调用工具时，只回复一句「检索完成」。禁止提前输出分析、草稿或 Markdown 报告，等待后续 JSON 报告指令。"""
@@ -44,8 +46,9 @@ FINAL_REPORT_PROMPT = (
     "根对象和每个 timeline 节点严格使用 Schema 中各自的 properties，不得添加自定义键。"
     "每个 timestamp 必须逐字复制引用事件中的完整 ISO 8601 日期时间，例如 2025-01-01T00:02:00.123000+00:00。"
     "任何节点都不能缩写日期、秒、小数秒或时区。返回前逐节点确认 host 和 timestamp 均来自同一条引用日志。"
-    "围绕证据可支持的关键动作合并重复观察，同一动作的补充通道和相邻记录可作为同一节点的佐证。"
-    "用最少的节点保留关键因果链，通常 6 到 8 个节点就足够。"
+    "围绕证据可支持的关键动作合并重复叙述，仅将直接支持该动作的记录作为佐证。"
+    "节点数量由实际攻击步骤决定。合并叙述时保留所有已确认攻击日志 ID，不为缩短报告删除正确证据。"
+    "从 supporting_log_ids 排除正常背景、仅用于基线的记录和未证实的关联；禁止把整个查询结果批量当作攻击证据。"
     "逐一核对字段拼写，技术编号字段只能写作 mitre_technique。"
     "显式填写 verdict 和 verdict_rationale。malicious 至少一个节点填准确 tactic_id，benign 的 timeline 和 affected_hosts 均为 []。"
     "同主机跨通道时间差超过 5 秒时，可附上其他通道的日志 ID 作为佐证；"

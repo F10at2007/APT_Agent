@@ -2,7 +2,7 @@
   {
     "id": "covenant_sc_query",
     "log_path": "data/logs/otrf_covenant_sc_query_dcerpc_smb_svcctl_sysmon.jsonl",
-    "report_path": "report_v5.json",
+    "report_path": "eval/results/report_covenant_sc_query.json",
     "rule_name": "OTRF Sysmon Service Control Process",
     "anchor_log_id": "otrf:covenant_sc_query_dcerpc_smb_svcctl_2020-08-05034820.json:126",
     "expected_hosts": ["WORKSTATION5.theshire.local", "MORDORDC.theshire.local"],
@@ -20,7 +20,7 @@
   {
     "id": "empire_mimikatz_logonpasswords",
     "log_path": "data/logs/otrf_empire_mimikatz_logonpasswords.jsonl",
-    "report_path": "report_empire_mimikatz_logonpasswords.json",
+    "report_path": "eval/results/report_empire_mimikatz_logonpasswords.json",
     "rule_name": "OTRF Sysmon PowerShell Access to LSASS",
     "anchor_log_id": "otrf:empire_mimikatz_logonpasswords_2020-08-07103224.json:2451",
     "expected_hosts": ["WORKSTATION5.theshire.local"],
@@ -37,7 +37,7 @@
   {
     "id": "apt29_day1",
     "log_path": "data/logs/otrf_apt29_day1.jsonl",
-    "report_path": "report_apt29_day1.json",
+    "report_path": "eval/results/report_apt29_day1.json",
     "rule_name": "OTRF PowerShell Remote Script Block",
     "anchor_log_id": "otrf:apt29_evals_day1_manual_2020-05-01225525.json:90494",
     "expected_hosts": ["SCRANTON.dmevals.local", "NASHUA.dmevals.local"],
@@ -56,7 +56,7 @@
   {
     "id": "benign_ops",
     "log_path": "eval/fixtures/benign_ops.jsonl",
-    "report_path": "report_benign.json",
+    "report_path": "eval/results/report_benign_ops.json",
     "alert_path": "eval/fixtures/benign_ops_alert.json",
     "rule_name": "Scheduled PowerShell Execution Review",
     "anchor_log_id": "ops:powershell:3",

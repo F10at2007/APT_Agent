@@ -69,6 +69,13 @@ class EvalTests(unittest.TestCase):
         self.assertEqual((score.host_recall, score.channel_coverage, score.event_coverage), (0.5, 0.5, 0.5))
         self.assertTrue(any("Missing hosts" in issue for issue in score.issues))
 
+    def test_score_declares_exact_labels_or_coverage_proxy(self):
+        self.assertEqual(self.score().attack_log_metric, "coverage_proxy")
+        self.case.expected_attack_log_ids = ["anchor", "remote"]
+        score = self.score()
+        self.assertEqual(score.attack_log_metric, "exact_f1")
+        self.assertEqual((score.attack_log_precision, score.attack_log_recall), (1.0, 1.0))
+
     def test_valid_extra_mitre_is_informational(self):
         self.report["timeline"][1]["mitre_technique"] = "T1021.002"
         self.report["timeline"][1]["tactic_id"] = "TA0008"

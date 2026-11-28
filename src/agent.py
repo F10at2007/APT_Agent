@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from time import perf_counter, sleep
 from typing import Iterable, cast
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
@@ -181,9 +183,14 @@ class APTHunterAgent:
         api_key = self.settings.api_key.get_secret_value()
         if not api_key or not self.settings.base_url:
             raise ValueError("请在 .env 配置 API_KEY 和 BASE_URL")
+        headers = {"User-Agent": "apt-hunter-agent/0.1"}
+        if urlsplit(self.settings.base_url).hostname == "opencode.ai":
+            # Keep routing and prompt caching stable throughout this investigation.
+            headers["x-opencode-session"] = str(uuid4())
         with OpenAI(
             api_key=api_key, base_url=self.settings.base_url,
             timeout=self.settings.request_timeout, max_retries=0,
+            default_headers=headers,
         ) as client:
             return self._investigate(client, messages, evidence, seen_log_ids, seen_raw_log_ids)
 

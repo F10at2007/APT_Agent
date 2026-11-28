@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .pytest_cache/
 data/logs/*.jsonl
+data/raw/
 report*.md
 report*.json
 report*.trace.json
