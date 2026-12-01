@@ -1,0 +1,11 @@
+.DS_Store
+._*
+**/._*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+dist/
+.local-output/
+data/
