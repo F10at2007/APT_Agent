@@ -20,6 +20,7 @@ COMPACT_FIELDS = (
     "log_id", "source_type", "canonical_host", "ts", "action", "event_id", "pid", "ppid",
     "logon_id", "session_id", "user", "image", "parent", "command", "target",
     "src_ip", "dst_ip", "src_port", "dst_port", "network_uid", "detail",
+    "process_guid", "object_id", "actor_id",
 )
 FILTERS = frozenset((
     "source_type", "canonical_host", "action", "event_id", "process_guid", "object_id", "actor_id",

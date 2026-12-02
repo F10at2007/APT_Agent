@@ -1,8 +1,12 @@
 ARG PYTHON_BASE=python:3.12-slim-bookworm@sha256:8a7e7cc04fd3e2bd787f7f24e22d5d119aa590d429b50c95dfe12b3abe52f48b
 FROM ${PYTHON_BASE}
 
+# Release images target B by default; use --build-arg AGENT_TRACK=A for A.
+ARG AGENT_TRACK=B
+ENV AGENT_TRACK=${AGENT_TRACK}
+
 LABEL org.opencontainers.image.title="DataCon APT log investigation agent"
-LABEL org.opencontainers.image.version="2.0.0"
+LABEL org.opencontainers.image.version="8.0.0"
 LABEL contest.contract.version="2"
 LABEL contest.runner.module="submission_agent.runner"
 

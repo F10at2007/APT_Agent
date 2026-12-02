@@ -98,7 +98,8 @@ def evaluate(row, count, target_count):
         if row.command and CREDENTIAL.search(command):
             add(6, "TA0006", "credential material access")
         if row.command and EVASION.search(command):
-            add(9, "TA0005", "log removal or security settings change")
+            impairment = re.search(r'wevtutil|clear-eventlog|set-mppreference|/var/log/', command, re.I)
+            add(9, "TA0112" if impairment else "TA0005", "log removal or security settings change")
         if row.command and PERSISTENCE.search(path(command)):
             add(6, "TA0003", "startup or account configuration modification")
         if row.command and LATERAL.search(command):
@@ -134,7 +135,7 @@ def evaluate(row, count, target_count):
         if row.action == "inject":
             add(5, "TA0005", "process injection or tampering event")
         if row.action == "clear_log":
-            add(10, "TA0005", "audit log cleared")
+            add(10, "TA0112", "audit log cleared")
         if row.action == "access_process" and basename(target) == "lsass.exe":
             try:
                 rights = int(row.detail, 0)

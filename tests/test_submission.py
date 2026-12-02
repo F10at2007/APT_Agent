@@ -15,7 +15,7 @@ import httpx
 from submission_agent.agent import APTHunterAgent, read_nodes, render
 from submission_agent.corroboration import expand, same_action, unique_termination
 from submission_agent.detection import Alert
-from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, parse_models
+from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, contest_budget, parse_models
 from submission_agent.log_engine import LogEngine, ROW_VALUES
 from submission_agent.orchestrator import cluster_alerts
 from submission_agent.prediction import EvidenceNode, build_prediction, empty_prediction, validate_prediction
@@ -360,11 +360,13 @@ class BudgetTests(TestCase):
         names = ["deepseek-v4-pro","glm-5.3","glm-5.3-flash","hy4-flash","deepseek-v4.1-flash","hy4"]
         models = parse_models(json.dumps(names))
         self.assertEqual([item.name for item in models],
-                         ["hy4-flash","glm-5.3-flash","deepseek-v4.1-flash","hy4","glm-5.3","deepseek-v4-pro"])
+                         ["deepseek-v4.1-flash","hy4-flash","glm-5.3-flash","hy4","glm-5.3"])
+        with patch.dict(os.environ, {"ALLOW_CUSTOM_MODEL": "0"}):
+            self.assertEqual(parse_models('["deepseek-v4-pro"]'), [])
         self.assertEqual(parse_models("glm-5.3")[0].effort, "low")
         self.assertEqual(parse_models('"deepseek-v4.1-flash"')[0].effort, "none")
         self.assertTrue(all(model.effort in model.supported_efforts for model in models))
-        self.assertNotIn("none", models[1].supported_efforts)
+        self.assertNotIn("none", models[2].supported_efforts)
         self.assertEqual(models[0].supported_efforts, ALL_EFFORTS)
 
     def test_dynamic_pool_and_exhaustion(self):
@@ -381,6 +383,42 @@ class BudgetTests(TestCase):
         self.assertFalse(second.admits(.051))
         now[0] = 3300
         self.assertFalse(second.admits(0))
+
+    def test_track_budget_defaults_caps_and_invalid_values(self):
+        for track, limit in (("A", 3.0), ("B", 20.0)):
+            for raw, expected in ((None, limit), ("999", limit), ("1.5", 1.5),
+                                  ("0", 0), ("nan", limit), ("-1", limit), ("bad", limit)):
+                with self.subTest(track=track, raw=raw), patch.dict(os.environ, {}, clear=True):
+                    os.environ["AGENT_TRACK"] = track
+                    if raw is not None:
+                        os.environ["AGENT_BUDGET_CNY"] = raw
+                    self.assertEqual(contest_budget(), expected)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(contest_budget(), 3.0)
+        with patch.dict(os.environ, {"AGENT_TRACK": "unknown"}):
+            with self.assertRaises(ValueError):
+                contest_budget()
+
+    def test_b_runner_uses_twenty_cny_pool(self):
+        from submission_agent import runner as runner_mod
+        caps = []
+
+        def analyze(index, data_dir, gateway, budget, checkpoint):
+            caps.append(budget.pool.cap)
+            return empty_prediction(), 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scenario = root / "data" / "sample"
+            scenario.mkdir(parents=True)
+            (scenario / "Label_Index.json").write_text('{}', encoding='utf-8')
+            with patch.dict(os.environ, {"DATA_PATH": str(root / "data"),
+                                         "ANSWER_PATH": str(root / "answers"), "OPENAI_MODEL": "[]",
+                                         "AGENT_TRACK": "B", "AGENT_BUDGET_CNY": "999"}), \
+                    patch.object(runner_mod, "analyze", side_effect=analyze):
+                self.assertEqual(main(), 0)
+            self.assertTrue((root / "answers" / "done.txt").is_file())
+        self.assertEqual(caps, [20.0])
 
     def test_429_502_retry_switch_and_usage(self):
         requests, waits = [], []
@@ -467,8 +505,10 @@ class BudgetTests(TestCase):
             path.write_text("".join(json.dumps({"hostname":"endpoint",
                             "timestamp_ms":1700000000000 + offset * 1000,
                             "object":"PROCESS","action":"CREATE","pid":pid, "ppid":ppid,
-                            "properties":{"image_path":image}}) + "\n"
-                            for _, offset, pid, ppid, image in records), encoding="utf-8")
+                            "properties":{"image_path":image,
+                                          "parent_image_path":dict((r[2], r[4]) for r in records).get(ppid, ''),
+                                          "command_line":"wevtutil cl Security" if log_id == expected else ''}}) + "\n"
+                             for log_id, offset, pid, ppid, image in records), encoding="utf-8")
             mirror = path.parent / "sysmon.xml"
             mirror.write_text(
                 '<Event><System><EventID>1</EventID><TimeCreated SystemTime="2023-11-14T22:13:22Z"/>'
@@ -493,9 +533,9 @@ class BudgetTests(TestCase):
                 thread.join()
             result = json.loads((root / "answer/sample/predict.json").read_text(encoding="utf-8"))
         validate_prediction(result, set(index))
-        self.assertEqual(set(result["physical_id_set"]), set(index))
+        self.assertEqual(set(result["physical_id_set"]), set(index) - {'pr-other'})
         self.assertEqual(set(result["ta_physical_ids"]), {"TA0002", "TA0112"})
-        self.assertTrue(all(len(ids) == len(set(ids)) == 3 for ids in result["ta_physical_ids"].values()))
+        self.assertTrue(all(1 <= len(ids) == len(set(ids)) <= 3 for ids in result["ta_physical_ids"].values()))
         self.assertEqual(len(requests), 3)
         first = json.loads(requests[0][1]["messages"][1]["content"])
         self.assertTrue({"pr-child", "pr-other", "pr-later"} <= {record["log_id"] for record in first["context"]})
@@ -544,7 +584,7 @@ class BudgetTests(TestCase):
             (scenario / 'Label_Index.json').write_text('{}', encoding='utf-8')
             answer = root / 'answer'
             with patch.dict(os.environ, {'DATA_PATH': str(root / 'data'), 'ANSWER_PATH': str(answer),
-                                         'OPENAI_MODEL': '[]', 'AGENT_BUDGET_CNY': '999'}), \
+                                         'OPENAI_MODEL': '[]', 'AGENT_BUDGET_CNY': '999', 'AGENT_TRACK': 'A'}), \
                     patch.object(runner_mod, 'analyze', side_effect=fail_late):
                 self.assertEqual(main(), 1)
             self.assertEqual(json.loads((answer / 'sample' / 'predict.json').read_text()), fallback)
@@ -758,7 +798,7 @@ class BudgetTests(TestCase):
         alert = evaluate(routine, count=1, target_count=1)
         self.assertLess(alert.score, 4)
 
-    def test_runner_skips_weak_clusters_when_strong_cluster_exists(self):
+    def test_runner_investigates_independent_plausible_clusters_after_strong_cluster(self):
         from submission_agent import runner as runner_mod
         strong_row = row("pr-strong", "ecar", ts=100, action="create", pid="11")
         weak_row = row("pr-weak", "ecar", ts=500, action="create", pid="22")
@@ -786,4 +826,4 @@ class BudgetTests(TestCase):
                 mock_engine.return_value.__enter__.return_value.by_ids.return_value = []
                 gw = Gateway("https://example.test", "k", parse_models("hy4-flash"))
                 runner_mod.analyze(root / "Label_Index.json", root / "data", gw, BudgetPool().allocate(1))
-        self.assertEqual(seen_clusters, [["pr-strong"]])
+        self.assertEqual(seen_clusters, [["pr-strong"], ["pr-weak"]])

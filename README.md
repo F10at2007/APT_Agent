@@ -2,6 +2,10 @@
 
 本工程已在初始工程上接入 DuckDB 日志检索、行为检测、多源证据关联和模型工具调用。运行时只读取日志及无标签索引，`Label.json` 仅供容器外评分。以下保留官方数据与提交合同，并补充当前实现的验证方式。
 
+v8 增加独立的攻击链候选通道：全量源内进程生命周期索引 → 创建镜像互证、文件版本写入/执行/加载、网络五元组与登录会话关系 → 有界候选子图 → 模型逐操作确认 → 证据准入。新链无需命中旧强规则。罕见程度用于排序，主机相同或时间相近不能直接合并进程；候选本身不会自动写入答案。
+
+`submission_agent/provenance.py` 实现关系索引与候选子图，`investigation.py` 负责覆盖优先调度和共享预算。场景间分配预算后，每个调查任务再分配独立费用和时间份额；任务用不完的份额留给后续任务。B 默认总预算上限 20 元，A 为 3 元。缺少进程创建记录的日志仍是图通道的覆盖限制。验证方法与结果见 `docs/apt-v8-refactor-report.txt`。
+
 ## Windows 原生验证与镜像构建
 
 在 PowerShell 中可直接运行下列脚本，无需 make、sh 或调用 WSL。按实际 Python 安装位置替换解释器路径；每次验证选择新的输出目录，避免混用历史结果。
@@ -15,10 +19,10 @@
 Windows 可安装 Docker Desktop 并启用 WSL 2 后端。Docker 就绪后执行：
 
 ```powershell
-pwsh -File 'D:\Codeproject\APT_Agent\scripts\build_submission.ps1' -Tag v3 -Python 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe'
+pwsh -File 'D:\Codeproject\APT_Agent\scripts\build_submission.ps1' -Track B -Tag b-v8 -Python 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe'
 ```
 
-构建脚本依次构建 `linux/amd64` 镜像、在断网且数据只读的容器中验证全部训练场景，再导出 `dist/apt-agent_v3.tar` 并显示 SHA256。只有验证通过才导出镜像；这一步仍不能验证真实模型网关效果。原生 Python 评测不能替代容器验证，A 榜训练成绩也不能代表 B 榜成绩。
+构建脚本依次构建 `linux/amd64` 镜像、在断网且数据只读的容器中验证全部训练场景，再导出 `dist/apt-agent_b-v8.tar` 并显示 SHA256。只有验证通过才导出镜像；这一步仍不能验证真实模型网关效果。原生 Python 评测不能替代容器验证，A 榜训练成绩也不能代表 B 榜成绩。
 
 仓库当前只维护这套比赛实现，入口为 `python -m submission_agent.runner`。单元测试在仓库根目录运行：
 
@@ -77,7 +81,7 @@ make train-test SCENARIO=A2
 
 | 路径 | 用途 |
 | --- | --- |
-| `submission_agent/runner.py` | 入口、输入输出合同与初始检测逻辑（`analyze_records`）；读取 `DATA_PATH`、遍历场景、写出 `predict.json` 和 `done.txt` |
+| `submission_agent/runner.py` | 入口、全量索引、候选调查与检查点；读取 `DATA_PATH`、遍历场景、写出 `predict.json` 和 `done.txt` |
 | `requirements.txt` | Python 依赖，增加依赖时固定精确版本 |
 | `Dockerfile` | 镜像构建文件；入口为 `python -m submission_agent.runner` |
 | `data/train/` | 本地训练场景，解压 `train.zip` 后生成，不进入镜像和提交包 |
@@ -100,7 +104,7 @@ make train-test SCENARIO=A2
 | `DATA_PATH` | 题目数据根目录，程序只读。 |
 | `OPENAI_BASE_URL` | OpenAI 兼容模型服务地址。 |
 | `OPENAI_API_KEY` | 本次任务专用密钥，任务结束后立即失效。 |
-| `OPENAI_MODEL` | 本次任务可用的模型，值为 JSON 数组字符串，例如 `["deepseek-v4.1-flash","deepseek-v4-pro","glm-5.3-flash","glm-5.3","hy4","hy4-flash"]`。 |
+| `OPENAI_MODEL` | 本次任务可用的模型，值为 JSON 数组字符串，例如 `["deepseek-v4.1-flash","glm-5.3-flash","glm-5.3","hy4","hy4-flash"]`。 |
 
 比赛运行容器只能访问内网，不能访问公网；模型网关地址由 `OPENAI_BASE_URL` 注入。所有依赖都要在 `docker build` 阶段安装好，运行阶段再执行 `pip install` 会失败。
 
@@ -256,7 +260,7 @@ find ./output -maxdepth 2 -type f
 
 ## 9 提交
 
-平台当前仅接受 Docker 镜像导出的 tar 文件上传。2026-12-01 的赛事公告已将 B 榜整个赛期提交机会调整为 23 次：初始 10 次，12 月 2 日起每天释放 2 次，最后一天释放 5 次；以平台实际剩余次数为准。开发完成后执行：
+平台当前仅接受 Docker 镜像导出的 tar 文件上传。2026-12-01 的赛事公告将 B 榜整个赛期提交机会调整为 23 次；2026-12-02 16:07:36 公告又为该赛道所有选手增加 3 次提交机会。实际可用次数以平台为准。开发完成后执行：
 
 ```bash
 make build
@@ -275,7 +279,7 @@ docker save -o contest-participant_v1.tar contest-participant:local
 
 ## 10 模型调用
 
-模型服务为 OpenAI 兼容接口。平台注入 `OPENAI_MODEL`，值为 JSON 数组字符串，例如 `["deepseek-v4.1-flash","deepseek-v4-pro","glm-5.3-flash","glm-5.3","hy4","hy4-flash"]`。使用 `json.loads` 解析，不要用 `.split(",")`。
+模型服务为 OpenAI 兼容接口。平台注入 `OPENAI_MODEL`，值为 JSON 数组字符串，例如 `["deepseek-v4.1-flash","glm-5.3-flash","glm-5.3","hy4","hy4-flash"]`。使用 `json.loads` 解析，不要用 `.split(",")`。2026-12-02 16:07:36 公告已移除 `deepseek-v4-pro`，DeepSeek 系列仅提供 `deepseek-v4.1-flash`。
 
 ```python
 import json
@@ -290,7 +294,6 @@ models = value if isinstance(value, list) else [value]
 | 模型 | 是否可关闭思考 | `reasoning_effort` 支持值 |
 | --- | --- | --- |
 | `deepseek-v4.1-flash` | 可以，传 `none` | `none`、`low`、`medium`、`high`、`max` |
-| `deepseek-v4-pro` | 不可以，传 `none` 返回 200，但仍会思考 | `none`、`low`、`medium`、`high`、`max` |
 | `glm-5.3-flash` | 不可以，传 `none` 返回 400 | `low`、`medium`、`high`、`max` |
 | `glm-5.3` | 不可以，传 `none` 返回 400 | `low`、`medium`、`high`、`max` |
 | `hy4` | 可以，传 `none` | `none`、`low`、`medium`、`high`、`max` |
@@ -301,7 +304,6 @@ models = value if isinstance(value, list) else [value]
 | 模型 | 输入单价 | 输出单价 |
 | --- | ---: | ---: |
 | `deepseek-v4.1-flash` | 2 | 8 |
-| `deepseek-v4-pro` | 9 | 27 |
 | `glm-5.3-flash` | 0.8 | 2.8 |
 | `glm-5.3` | 8 | 28 |
 | `hy4` | 6 | 18 |
@@ -309,7 +311,9 @@ models = value if isinstance(value, list) else [value]
 
 费用按实际 token 用量计算：输入和输出 token 分别按对应单价（元/百万 token）计费，两部分相加。
 
-每个智能体运行一次（一个容器从启动到结束）的模型费用限额为 **3 元**（2026-12-01 官方赛题页 2.4.2 节），请控制上下文长度、输出长度、调用次数和思考强度。程序默认按全部场景共享 3 元预算，并将 `AGENT_BUDGET_CNY` 的有效值限制在 3 元以内。
+按 2026-12-02 15:34:32 公告，每次容器运行的模型额度为 **A 榜 3 元、B 榜 20 元**，由全部场景共享。`AGENT_TRACK=A` / `B` 显式选择榜单，`AGENT_BUDGET_CNY` 可设置更低预算，超出所选榜单上限会被截断；未设置预算时使用该榜单额度。不要根据场景数推断榜单。
+
+原生 Python 入口未设置 `AGENT_TRACK` 时默认 A。Docker 镜像默认内置 `AGENT_TRACK=B`，用于 B 榜提交；提交 A 榜时用 `docker build --build-arg AGENT_TRACK=A -t apt-agent:a .`，或通过 Windows 构建脚本的 `-Track A` 参数构建，B 榜用 `-Track B`（默认）。训练脚本 `evaluate_training.py` 和 `run_training.sh` 始终覆盖为 A，即使验证的镜像面向 B 榜。平台不会自动注入这个自定义变量，因此提交前必须选择正确镜像。保留现有 3300 秒内部时限，为平台 60 分钟总时限留出收尾时间。
 
 思考强度统一通过请求体顶层的 `reasoning_effort` 控制；不要传 `thinking`，网关会忽略。请显式设置 `reasoning_effort`，不要依赖默认值。
 
@@ -366,3 +370,49 @@ models = value if isinstance(value, list) else [value]
 ## 12 申诉
 
 如对判分或成绩有异议，请在赛事 QQ 群联系主办方，按主办方流程申诉；不要在答案目录中写入申诉材料。
+
+## 13 A 榜反馈后的改进
+
+平台 v1 答案在本地官方评分器复算的三个场景成绩为 74.7879、99.6226、94.9774，均分 89.7960；这与未调用模型的离线基线 70.8720 是不同评测模式。
+
+模型调用现在优先选择可关闭思考的 `deepseek-v4.1-flash`，保留可用模型降级。思考模型预留更多输出 token；遇到截断时增加输出上限后重试，费用预留也随之调整。日志增加 `truncated_responses`，不再把截断与其他失败混在一起观察。模型输出要求紧凑、逐操作的证据节点。
+
+查询工具可解析已经观察到的日志 ID、主机和 `session:<id>`，并支持在已知主机范围内使用过滤条件；无法唯一确定锚点时返回明确错误。不会跨到未观察过的主机做无界检索。模型最多调查四个符合阈值的独立告警簇，每簇最多六轮，仍受榜单总费用与总时间限制。
+
+关联逻辑补充：已确认代码加载实例的低数量启动模块观察、同一写入任务投放的资源被已确认受控进程读取、模型已确认的 Linux 交互行为对应的登录和祖先进程。均保留主机、来源、会话、时间与 PID 生命周期边界，不使用训练场景名、物理记录 ID、IP 或攻击样本文件名作为检测规则。
+
+Enterprise 战术指南补充 `TA0112 Defense Impairment`（MITRE，2026 年新增）：https://attack.mitre.org/tactics/TA0112/ 。明确的审计日志清除、安全工具或防火墙损坏与普通的规避、配置发现分别解释。提交程序不读取训练标签；验证脚本在推理完成后读取标签评分。
+
+Windows 原生 DuckDB 测试若无响应，可使用构建脚本中的 Linux 容器回归测试。构建脚本会先运行测试，再进行三场景断网验证，成功后才导出提交包。历史答案后处理回放仅验证确定性关联效果，不能代替新版本在平台上的模型运行成绩。
+
+## 14 v4 回退修复（a-v5）
+
+v4 平台答案用官方评分器复算，均分为 66.2594；75 条标准物理记录全部命中，但另外提交了 50 条误报，且部分 TA 正确证据被挤出前三。a-v5 将模型回答作为待核实候选，通过独立合并层后才允许补全其他来源的记录。
+
+新增记录需要与已确认的源内进程实例及其祖先关联，检查主机、进程映像、会话和 PID 生命周期。另一个交互会话只有在受控端点附近、具有多个不同的稀有自定义程序、唯一登录与跨来源登录佐证时才能进入；同主机、同 PID、罕见命令或模型自报高置信均不足以单独准入。具有独立强证据的其他攻击簇仍有自己的规则根节点。这一策略偏重精确率，可能漏掉尚无独立关联证据的新攻击链。
+
+模型 TA 标签逐条记录核验；已有规则 TA 证据保留优先位置，模型只补充空余候选。运行日志新增 `[merge]`，记录提议、准入、拒绝及新增物理记录数量。
+
+`scripts/replay_saved_answers.py` 可将脱敏保存回答接入实际 `runner.analyze`、调查工具与合并流程，全程不访问在线模型；推理完成后才读取标签评分。v4 的 22 次保存回答完整重放得到 85、100、100 分，均分 95，50 条原误报全部剔除，75 条正确记录保留。此结果验证合并修复，不是新平台成绩，也不能保证重新采样的模型回答仍有相同召回率。
+
+## 15 进程实例与 TA 复核（a-v6 候选）
+
+a-v6 保留 a-v5 的物理证据准入，增加独立的 TA 复核。模型新增的已准入实例若存在具体动作，程序会采集同主机、来源、PID、映像和生命周期内的有限上下文；先提出持久化、规避、凭据访问或防御破坏的标签与原文引用，再检查解释是否得到观测支持。两次模型调用共用原有费用与时间预算。复核只能将标签关联到已有物理记录，不能增加物理记录；规则证据优先于模型候选。
+
+这条复核路径允许旧关键词规则没有识别出的具体操作获得 TA 标签。证据必须来自同一进程实例，引用内容必须实际展示；程序名、重复启动、普通配置查询和工具可能具有的能力不足以代替实际动作。原文引用匹配与两次模型判断仍不等于语义绝对正确，因此保留严格边界和回归检查。
+
+调查上下文补充进程 GUID、对象 ID 和父对象 ID；提示词要求分开不同启动实例，并允许同一实例在有不同动作证据时具有多个标签。此设计依据公开的设备入侵行为研究，但没有加入场景名、答案 ID 或攻击文件名匹配规则。背景资料：[Cisco Talos 2024 研究](https://blog.talosintelligence.com/arcanedoor-new-espionage-focused-campaign-found-targeting-perimeter-network-devices/)。
+
+目前固定历史回答回放仍为 85、100、100。A1 的已见记录没有提供缺失四个 TA 所需的具体动作，本版没有按文件名或顺序强行补标，不能声称 A1 已提分。
+
+本地配置 `API_KEY=${DEEPSEEK_API_KEY}` 需展开环境变量；最初预检脚本误发字面字符串导致 401，不能据此判断密钥无效。`scripts/local_model_config.py` 修复展开、引用检查和引用缺失时报错，修复后预检 HTTP 200。用户授权后，用同一 `deepseek-flash` 配置各做一次真实 A1 对比，a-v5 与 a-v6 均为 85 分、21 条正确记录、零误报；按最高未缓存单价估算合计 0.150928 元。结果位于 `.local-output/live-A1-comparison`，不是平台成绩。本版仍为候选，尚未证明能提高 A1 分数。
+
+## 16 v5 平台遗漏修复（a-v7）
+
+实际 `dist/v5-output` 答案复算为 79.4545、100、100，均分 93.1515。A1 模型最终未引用配置查询，导致该进程创建/退出两条记录均遗漏，攻击步骤只命中 5/6；三个场景均无物理记录误报，26 次请求也无失败或截断。这与此前固定其他回答重放得到的 95 分是不同运行结果。
+
+a-v7 在已通过 v5 准入、具有跨来源登录佐证的攻击会话中增加有限补全：同一稀有自定义程序在同一源内父 shell 实例下，十分钟内结束并再次执行，命令参数保持一致；两次执行之间仅有一个直接子进程，且该进程是稀有、完整结束的只读配置查询时，补入查询及其可唯一确认的退出/来源镜像。不同主机、会话、用户、父进程实例、常见重复查询、多个中间命令、缺少退出边界或 shell 表达式均不能使用这条补全。它只补物理证据，不从顺序猜测 TA。
+
+对本次 v5 的 26 次保存回答重放，A1 为 85 分、21 条正确记录、零误报、6/6 步骤，另外两题保持 100，均分 95。历史 v4 的 22 次保存回答回归也保持 85、100、100，原 50 条误报仍全部剔除。这些是保存回答重放结果，不是新的平台运行成绩；A1 剩余 TA 分类失分尚未解决。
+
+本版默认关闭未证明提分的实验 TA 复核；只有显式设置 `AGENT_TACTIC_REVIEW=1` 才启用。a-v7 提交包仍是 A 榜配置，不能作为内置 B 榜预算的包使用。诊断工具 `scripts/analyze_platform_results.py` 只导出评分与白名单响应字段，不复制平台临时密钥。

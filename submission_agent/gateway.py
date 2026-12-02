@@ -23,16 +23,17 @@ class Model:
 
 ALL_EFFORTS = ("none", "low", "medium", "high", "max")
 MODELS = (
+    Model("deepseek-v4.1-flash", 2, 8, "none", ALL_EFFORTS),
     Model("hy4-flash", 0.5, 2, "low", ALL_EFFORTS),
     Model("glm-5.3-flash", 0.8, 2.8, "low", ALL_EFFORTS[1:]),
-    Model("deepseek-v4.1-flash", 2, 8, "none", ALL_EFFORTS),
-    Model("hy4", 6, 18, "low", ALL_EFFORTS),
+    Model("hy4", 6, 18, "none", ALL_EFFORTS),
     Model("glm-5.3", 8, 28, "low", ALL_EFFORTS[1:]),
-    Model("deepseek-v4-pro", 9, 27, "none", ALL_EFFORTS),
 )
 OUTPUT_TOKENS = 3000
+THINKING_OUTPUT_TOKENS = 8192
+MAX_OUTPUT_TOKENS = 12000
 ATTEMPTS_PER_MODEL = 2
-MAX_REQUEST_SECONDS = 45
+MAX_REQUEST_SECONDS = 90
 TRANSIENT = {408, 429}
 
 
@@ -67,6 +68,16 @@ def env_float(name, default, ceiling=None):
     return min(value, ceiling) if ceiling else value
 
 
+def contest_budget():
+    """Use an explicit track: platform data does not reliably identify A/B."""
+    track = os.environ.get("AGENT_TRACK", "A").strip().upper()
+    limits = {"A": 3.0, "B": 20.0}
+    if track not in limits:
+        raise ValueError("AGENT_TRACK must be A or B")
+    limit = limits[track]
+    return env_float("AGENT_BUDGET_CNY", limit, limit)
+
+
 @dataclass
 class Counters:
     prompt: int = 0
@@ -74,6 +85,7 @@ class Counters:
     estimated_prompt: int = 0
     estimated_completion: int = 0
     failed_requests: int = 0
+    truncated_responses: int = 0
     calls: int = 0
 
 
@@ -168,7 +180,8 @@ class Gateway:
             model = self.models[index]
             body = {
                 "model": model.name, "messages": messages,
-                "max_tokens": OUTPUT_TOKENS, "reasoning_effort": model.effort,
+                "max_tokens": OUTPUT_TOKENS if model.effort == 'none' else THINKING_OUTPUT_TOKENS,
+                "reasoning_effort": model.effort,
             }
             if tools:
                 body["tools"] = tools
@@ -176,12 +189,14 @@ class Gateway:
                 body["response_format"] = {"type": "json_object"}
             # UTF-8 bytes bound normal text tokenizers; halve for JSON/ASCII overhead.
             reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-            reserve = model.cost(reserved_prompt, OUTPUT_TOKENS)
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
+                output_tokens = body['max_tokens']
+                reserve = model.cost(reserved_prompt, output_tokens)
                 if not budget.admits(reserve):
                     break
                 budget.counters.calls += 1
+                truncated = False
                 try:
                     response = self.send(body, min(MAX_REQUEST_SECONDS, budget.remaining_time(True)))
                 except httpx.HTTPStatusError as error:
@@ -193,20 +208,24 @@ class Gateway:
                     retry = status in TRANSIENT or status >= 500
                     # A gateway timeout/error can occur after the upstream billed the request.
                     if status in {408} or status >= 500:
-                        budget.charge(model, reserved_prompt, OUTPUT_TOKENS, False)
+                        budget.charge(model, reserved_prompt, output_tokens, False)
                 except (httpx.RequestError, TimeoutError, ValueError):
                     retry = True
-                    budget.charge(model, reserved_prompt, OUTPUT_TOKENS, False)
+                    budget.charge(model, reserved_prompt, output_tokens, False)
                 else:
                     usage = response.get("usage") if isinstance(response, dict) else None
                     prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
                     completion = usage.get("completion_tokens") if isinstance(usage, dict) else None
                     measured = all(type(value) is int and value >= 0 for value in (prompt, completion))
                     budget.charge(model, prompt if measured else reserved_prompt,
-                                  completion if measured else OUTPUT_TOKENS, measured)
+                                  completion if measured else output_tokens, measured)
                     choices = response.get("choices") if isinstance(response, dict) else None
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                         choice = choices[0]
+                        if choice.get('finish_reason') == 'length':
+                            truncated = True
+                            budget.counters.truncated_responses += 1
+                            body['max_tokens'] = min(MAX_OUTPUT_TOKENS, output_tokens * 2)
                         if choice.get("finish_reason") != "length" and isinstance(choice.get("message"), dict):
                             self.preferred = index
                             return index, choice["message"]
@@ -216,5 +235,6 @@ class Gateway:
                 attempt += 1
                 if not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True) < delay + 1:
                     break
-                self.sleep(delay)
+                if not truncated:
+                    self.sleep(delay)
         return None

@@ -12,3 +12,10 @@ __pycache__/
 venv/
 dist/
 .local-output/
+
+# Saved contest page snapshots; regenerate from the contest site when needed.
+/datacon-2026-apt-B.html
+/question.htm
+/DataCon_files/
+/datacon-2026-apt-B_files/
+/question_files/

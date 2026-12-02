@@ -26,6 +26,7 @@ chmod 777 "$OUTPUT_ROOT" 2>/dev/null || true
 
 echo "[1/2] 按平台运行契约启动镜像，分析场景 ${SCENARIO}……"
 docker run --rm \
+  -e AGENT_TRACK=A \
   -e ANSWER_PATH=/output \
   -e DATA_PATH=/data \
   -e OPENAI_BASE_URL \

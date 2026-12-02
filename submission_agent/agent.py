@@ -26,15 +26,32 @@ SYSTEM = (
     "Rarity alone is insufficient. Exclude routine git, pytest, pip, ls, monitoring and log rotation. "
     "Follow the confirmed chain beyond the initial anchors and account for each independently "
     "documented malicious step. Emit a separate high-confidence node for each such step with "
-    "supporting_log_ids (direct observations only) and 1-2 directly supported tactic_ids "
+    "supporting_log_ids (direct observations only) and directly supported tactic_ids "
     "(strongest first). Exclude routine scheduled tasks and unrelated host activity. "
     "Do NOT guess TA0001/TA0003/TA0004/TA0007/TA0008/TA0009 without direct proof: TA0003 requires "
     "explicit persistence changes (Run keys, service/task/cron/SSH keys); TA0009 requires sensitive "
     "data staging, not log rotation; TA0001 requires observed external initial access; TA0005 covers "
-    "evasion/sideloading/hijacking/log-clearing/obfuscation. TA0011 needs network evidence or "
+    "evasion/sideloading/hijacking/obfuscation; TA0112 covers directly disabling or modifying "
+    "security tools, firewalls, audit pipelines and system logging. TA0011 needs network evidence or "
     "a clear network command. A confirmed TLS peer's process alone does not prove a separate "
     "TA0002 execution step. Only cite shown log_id values. "
-    "Return JSON {\"nodes\": [...]}. Enterprise tactic guide: "
+    "Return only compact JSON {\"nodes\": [{\"verdict\":\"malicious\",\"confidence\":\"high\","
+    "\"supporting_log_ids\":[\"shown-id\"],\"tactic_ids\":[\"TA0002\"]}]}. "
+    "Every node must include verdict and confidence. Omit titles, summaries and prose. "
+    "Separate distinct operations into separate nodes and choose tactics for each operation, "
+    "not for the entire chain. Distinguish executing a process (TA0002), hiding activity (TA0005), "
+    "and directly impairing defensive mechanisms (TA0112). Ordinary configuration discovery alone "
+    "does not establish defense impairment, credential access or persistence. "
+    "Keep different source-local process instances separate even when image and command match. "
+    "Use PID, creation time, object_id/process_guid and lifecycle effects to distinguish them. "
+    "If several tactics are evidenced for one instance, cite the corresponding effect records "
+    "in separate nodes; do not infer persistence or credential access from repetition alone. "
+    "A causal_chain input is a candidate, not an established attack. Verify its typed relations "
+    "and ordered operations, compare benign explanations, and cite at least two distinct observed "
+    "operation types when confirming a new chain. Same-host proximity and sensor mirrors do not "
+    "constitute independent steps. Use causal_chain inspection to examine an indexed neighborhood. "
+    "For inspect_logs, anchor is a shown log_id, observed host, or shown session:<id>; "
+    "filters must stay on an observed host. Enterprise tactic guide: "
     + ", ".join(f"{key} {label}" for key, label in TACTIC_NAMES.items())
     + ". For directly evidenced network appliance, ICS or firmware control-plane activity, use "
     "the applicable MITRE ICS tactic only when its meaning matches the observed operation: "
@@ -42,14 +59,14 @@ SYSTEM = (
 )
 
 TOOL_RESULT_CHARS = 6400
-MODES = ("around", "session", "process_tree", "host_activity", "rare_sessions")
+MODES = ("around", "session", "process_tree", "host_activity", "rare_sessions", "causal_chain")
 INITIAL_CONTEXT_ROWS = 24
 
 TOOL = {
     "type": "function",
     "function": {
         "name": "inspect_logs",
-        "description": "Read shown IDs or query a shown anchor. rare_sessions groups uncommon interactive events by host user session.",
+        "description": "Read shown IDs or query an observed log_id, host or session:<id> anchor. Filters are bounded to observed hosts. rare_sessions groups interactive events by session.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -125,9 +142,34 @@ def read_nodes(content, seen):
 
 
 class APTHunterAgent:
-    def __init__(self, engine, gateway, budget, max_steps=4):
+    def __init__(self, engine, gateway, budget, max_steps=6):
         self.engine, self.gateway, self.budget = engine, gateway, budget
         self.max_steps = max_steps
+        self.provenance = None
+        self.active_chain = None
+
+    def _resolve_anchor(self, anchor, filters, seen):
+        if anchor in seen:
+            row = seen[anchor]
+            return row if not filters.get('canonical_host') or filters['canonical_host'] == row.canonical_host else None
+        rows = [row for row in seen.values()
+                if row.canonical_host and row.ts is not None and not row.source_type.startswith('zeek_')]
+        if anchor.startswith(('session:', 'logon:')):
+            kind, value = anchor.split(':', 1)
+            field = 'session_id' if kind == 'session' else 'logon_id'
+            rows = [row for row in rows if getattr(row, field) == value]
+        elif anchor:
+            rows = [row for row in rows if row.canonical_host == anchor]
+        for field in ('canonical_host', 'session_id', 'logon_id'):
+            if filters.get(field):
+                rows = [row for row in rows if getattr(row, field) == filters[field]]
+        if filters.get('pid'):
+            matching = [row for row in rows if row.pid == filters['pid']]
+            if matching:
+                rows = matching
+        if not rows or len({row.canonical_host for row in rows}) != 1:
+            return None
+        return min(rows, key=lambda row: (row.action != 'create', not has_user_session(row), row.ts, row.log_id))
 
     def _inspect(self, arguments, seen, max_chars=TOOL_RESULT_CHARS):
         if max_chars <= 2:
@@ -142,24 +184,42 @@ class APTHunterAgent:
         if (not isinstance(ids, list) or not isinstance(filters, dict) or
                 not isinstance(anchor, str) or type(window) is not int or
                 mode not in MODES or
+                any(key not in FILTERS or not isinstance(value, str) for key, value in filters.items()) or
                 len(ids) > 8 or len(filters) > 8):
             raise ValueError("Invalid inspection parameters")
         rows = []
         grouped_result = {"rare_sessions": []} if mode == "rare_sessions" else None
-        if anchor in seen:
-            if mode == "session":
-                rows = self.engine.session_timeline(seen[anchor], min(7200, max(1, window)), limit=20)
+        resolved = self._resolve_anchor(anchor, filters, seen)
+        if resolved is None and (anchor or filters or not ids):
+            error = {"error": "No unique observed anchor. Use a shown log_id or known host/session.",
+                     "known_hosts": sorted({row.canonical_host for row in seen.values() if row.canonical_host})[:4]}
+            return error if len(render(error)) <= max_chars else []
+        if resolved is not None:
+            if mode == 'causal_chain':
+                if self.provenance is None:
+                    return {'error': 'No provenance index available'}
+                candidates = [chain for chain in self.provenance.chains if resolved.log_id in chain.rows]
+                if not candidates:
+                    return {'error': 'No indexed causal neighborhood for this observation'}
+                context = candidates[0].context(max_chars=max_chars)
+                if context is None:
+                    return []
+                shown = {item['log_id'] for item in context['operations']}
+                seen.update((item, candidates[0].rows[item]) for item in shown)
+                return context
+            elif mode == "session":
+                rows = self.engine.session_timeline(resolved, min(7200, max(1, window)), limit=20)
             elif mode == "process_tree":
-                rows = self.engine.process_tree(seen[anchor], min(3600, max(1, window)), limit=20)
+                rows = self.engine.process_tree(resolved, min(3600, max(1, window)), limit=20)
             elif mode == "host_activity":
-                rows = self.engine.host_activity(seen[anchor], min(7200, max(1, window)), limit=20)
+                rows = self.engine.host_activity(resolved, min(7200, max(1, window)), limit=20)
             elif mode == "rare_sessions":
-                sessions = self.engine.host_rare_sessions(seen[anchor], min(7200, max(1, window)))
+                sessions = self.engine.host_rare_sessions(resolved, min(7200, max(1, window)))
                 self._inspect_sessions(sessions, grouped_result, arguments, seen, max_chars)
             elif filters:
-                rows = self.engine.related(seen[anchor], filters, min(7200, max(1, window)), limit=20)
+                rows = self.engine.related(resolved, filters, min(7200, max(1, window)), limit=20)
             elif not ids:
-                rows = self.engine.context(seen[anchor], limit=15)
+                rows = self.engine.context(resolved, limit=15)
         if ids:
             rows.extend(seen[item] for item in ids if isinstance(item, str) and item in seen)
         contextual = []
@@ -322,13 +382,18 @@ class APTHunterAgent:
 
     def investigate(self, cluster):
         seen = {alert.row.log_id: alert.row for alert in cluster}
-        context, sessions = self._initial_context(cluster)
+        context, sessions = self._initial_context(cluster) if self.active_chain is None else ([], [])
         seen.update((row.log_id, row) for row in context)
         for session in sessions:
             seen.update((row.log_id, row) for row in session["rows"])
         anchors = [{"event": compact(alert.row), "signals": alert.reasons,
                     "tactic_hints": alert.tactics} for alert in cluster]
         initial = {"anchors": anchors, "context": [compact(row) for row in context]}
+        if self.active_chain is not None:
+            initial['investigation_kind'] = 'causal_chain'
+            initial['chain'] = self.active_chain.context()
+            seen.update((item['log_id'], self.active_chain.rows[item['log_id']])
+                        for item in initial['chain']['operations'])
         if sessions:
             initial["rare_sessions"] = [session_view(session) for session in sessions]
         messages = [
@@ -378,3 +443,10 @@ class APTHunterAgent:
                 remaining_chars -= len(content)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
         return []
+
+    def investigate_chain(self, chain):
+        self.active_chain = chain
+        try:
+            return self.investigate(chain.anchors())
+        finally:
+            self.active_chain = None
