@@ -340,6 +340,7 @@ def syslog(row, text, year_hint):
     row.image, row.pid, row.detail = program, number(pid), message
     ssh = SSH.search(message)
     pam = PAM.search(message)
+    session_open = re.search(r'\bNew session (\S+) of user ([^\s.]+(?:\.[^\s.]+)*)\.', message)
     cron = CRON.match(message)
     if ssh:
         row.action, row.user, row.src_ip, row.src_port = "login", *ssh.groups()
@@ -351,6 +352,9 @@ def syslog(row, text, year_hint):
         remote = re.search(r"\brhost=(\S+)", message)
         if remote:
             row.src_ip = address(remote[1])
+    elif session_open and program.lower() == 'systemd-logind':
+        row.action = 'session_open'
+        row.session_id, row.user = session_open.groups()
     elif cron:
         row.action, row.user, row.command = "scheduled_command", *cron.groups()
     elif program.lower() == "sudo" and "COMMAND=" in message:

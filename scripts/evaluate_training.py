@@ -37,7 +37,8 @@ def main():
         parser.error('Configure OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL, or pass --offline')
     output.mkdir(parents=True)
     answers = output / 'answers'
-    env = dict(os.environ, DATA_PATH=str(data), ANSWER_PATH=str(answers), PYTHONPATH=str(ROOT))
+    env = dict(os.environ, DATA_PATH=str(data), ANSWER_PATH=str(answers), PYTHONPATH=str(ROOT),
+               AGENT_TRACK='A')
     if args.offline:
         env.update(OPENAI_BASE_URL='', OPENAI_API_KEY='', OPENAI_MODEL='[]')
     command = [sys.executable, '-m', 'submission_agent.runner']
@@ -50,7 +51,7 @@ def main():
         if args.offline:
             command.extend(['--network', 'none'])
         for name in ('OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_MODEL',
-                     'AGENT_BUDGET_CNY', 'AGENT_TIME_SECONDS'):
+                     'AGENT_TRACK', 'AGENT_BUDGET_CNY', 'AGENT_TIME_SECONDS'):
             if name in env:
                 command.extend(['-e', name])
         command.append(args.image)

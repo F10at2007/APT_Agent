@@ -6,6 +6,7 @@ import re
 from .corroboration import account, expand, process_start, unique_termination
 from .detection import Alert, INTERPRETER, UNUSUAL_PATH, basename, external, path
 from .log_engine import INVALID_LOGON_IDS
+from .evidence import bootstrap_modules, planted_resources
 
 WRITTEN_CODE = re.compile(r"\.(?:dll|ocx|sys|exe|bat|cmd|vbs|js|ps1|hta|so|sh|bash|py|pl)$", re.I)
 SCRIPT_WRITERS = re.compile(r"(?:cmd|powershell|pwsh|wscript|cscript|bash|dash|sh|python[\d.]*)(?:\.exe)?$")
@@ -256,6 +257,26 @@ def strong_signals(engine, alerts, check_deadline):
                     add(starts[0], 10, ("TA0011",), "endpoint process initiated the confirmed TLS session")
 
     # A later PID reuse does not invalidate the preceding instance's termination.
+    proven_loads = [alert for alert in matches.values() if alert.row.action == 'module'
+                    and any(reason in alert.reasons for reason in (
+                        'adjacent module loaded by confirmed process',
+                        'separate process loaded the exact newly written code'))]
+    proven_writers = [alert.row for alert in matches.values()
+                      if 'interpreter launched the protected-path code write' in alert.reasons]
+    for alert in proven_loads:
+        check_deadline()
+        for module in bootstrap_modules(engine, alert.row):
+            add(module, 10, alert.tactics, 'bounded startup observation of confirmed code-loading instance')
+        compromised = process_start(engine, alert.row, 120)
+        if not compromised:
+            continue
+        for writer in proven_writers:
+            if writer.canonical_host != compromised.canonical_host or writer.source_type != compromised.source_type:
+                continue
+            for creator, write, read in planted_resources(engine, writer, compromised):
+                add(creator, 10, ('TA0005',), 'same writer job planted resource consumed by compromised process')
+                add(write, 10, ('TA0005',), 'exact newly planted resource consumed by compromised process')
+                add(read, 10, ('TA0002', 'TA0005'), 'compromised process read the exact newly planted resource')
     starts = [alert for alert in matches.values() if alert.row.action == "create" and alert.row.pid]
     for alert in starts:
         check_deadline()

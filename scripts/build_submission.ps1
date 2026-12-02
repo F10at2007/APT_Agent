@@ -3,8 +3,10 @@ param(
     [ValidatePattern('^[a-z0-9][a-z0-9_.-]*$')]
     [string]$ImageName = 'apt-agent',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
-    [string]$Tag = 'v3',
-    [string]$Python = 'python'
+    [string]$Tag = 'b-v8',
+    [string]$Python = 'python',
+    [ValidateSet('A', 'B')]
+    [string]$Track = 'B'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,8 +21,20 @@ if ($Tag -eq 'latest') {
 & docker info --format '{{.OSType}}'
 if ($LASTEXITCODE -ne 0) { throw 'Docker Engine is not available.' }
 $imageReference = "${ImageName}:${Tag}"
-& docker build --platform linux/amd64 --tag $imageReference $projectRoot
+& docker build --platform linux/amd64 --build-arg "AGENT_TRACK=$Track" --tag $imageReference $projectRoot
 if ($LASTEXITCODE -ne 0) { throw 'Image build failed.' }
+
+$testsDirectory = Join-Path $projectRoot 'tests'
+$trainingDirectory = Join-Path $projectRoot 'data'
+if (Test-Path -LiteralPath $testsDirectory) {
+    & docker run --rm --network none --platform linux/amd64 `
+        --mount "type=bind,source=$testsDirectory,target=/validation/tests,readonly" `
+        --mount "type=bind,source=$trainingDirectory,target=/validation/data,readonly" `
+        --mount "type=bind,source=$projectRoot/scripts,target=/validation/scripts,readonly" `
+        --workdir /validation --env AGENT_TRACK=A --entrypoint python $imageReference `
+        -m unittest discover -s /validation/tests -v
+    if ($LASTEXITCODE -ne 0) { throw 'Container regression tests failed; no submission archive was exported.' }
+}
 
 $runName = 'container-' + [guid]::NewGuid().ToString('N')
 $validationPath = Join-Path $projectRoot (Join-Path '.local-output' $runName)

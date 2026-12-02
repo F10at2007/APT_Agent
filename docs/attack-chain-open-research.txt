@@ -1,0 +1,90 @@
+多源异构日志与多步攻击链：公开数据、论文及落地顺序
+核查日期：2026-12-02。已核对作者/发布方页面、仓库说明和数据目录；尚未下载以下新选数据全集或运行论文基准。
+
+术语
+相关研究主要称为 provenance-based intrusion detection（PIDS）、attack investigation/reconstruction 和 alert correlation。
+公开数据主要是实验环境中实际采集的受控攻击与正常行为日志，不能称为实际受害企业现场数据。
+一个溯源图有多种实体，不自动等于完成了跨传感器关联；还要检查原始日志来源和映射字段。
+
+推荐数据
+1. ATLASv2：优先验证正常背景下的多步攻击恢复。
+https://arxiv.org/abs/2401.01341
+作者复现 ATLAS 的十个攻击场景，增加 Sysmon/Carbon Black 观测，并让研究人员实际日常使用机器来改善正常背景。
+原始 ATLAS 同时发布代码、raw_logs 和 paper_experiments：
+https://github.com/purseclab/ATLAS
+注意：ATLASv2 与 ATLAS 使用同一套攻击计划，不能简单地一个训练、一个测试后声称验证了未知攻击家族。
+原始 ATLAS 复现 README 包含人工清理和补充结果的步骤，自动化比较时必须固定评估规则，不进行人工补答案。
+ATLASv2 的预处理 EDR 子集可从 PIDSMaker 数据发布获取，但不能把该子集当作保留了全部原始多源日志。
+
+2. OpTC：优先验证端点与网络关联及大背景中的少量攻击。
+https://github.com/FiveDirections/OpTC-data
+官方发布 ecar、bro、ecar-bro；ecar-bro 把端点 FLOW-START 与 bro-id 关联，提供红队 ground-truth 报告。
+包含持续正常行为和红队活动，官方说明采集 500 台主机，压缩原始数据约 1 TB，全集不宜直接拉取。
+按攻击活动选择完整时间段、相关主机和正常邻居。先检查与赛题原始数据是否重合，相同格式不能证明独立性。
+报告级事实并非本赛题逐记录 Label.json；标注映射必须另做且可审计。
+
+3. NODLINK 作者数据：用来补充跨系统攻击与良性对照。
+https://github.com/PKU-ASAL/Simulated-Data
+作者公开三台主机上的五次受控攻击：Ubuntu、Windows Server 2012、Windows 10；附行为描述、标注与 benign/anomaly 数据。
+这是作者采集的演练数据，不是本项目生成的极简合同测试；仍应检查传感器类型、标注粒度和正常样本代表性。
+
+4. DARPA TC E3/E5：用于溯源关系、图规模及跨系统验证。
+https://github.com/darpa-i2o/Transparent-Computing
+包含 CADETS、THEIA、TRACE 等不同平台传感器的数据与 ground truth 文档；不是每个子集都具备赛题所有日志源。
+原始 CDM 需要适配，不能直接用当前 eCAR/Windows XML 解析器加载。
+
+5. OTRF APT29 compound：方便核查 Windows 多阶段行为。
+https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29
+发布 Day 1/Day 2、多个 Windows 日志通道和演练场景链接；比单个 atomic 抓取适合观察长链。
+发布目录列示 367M/1.6GB，不将目录展示大小直接认作 ZIP 网络下载大小。逐事件完整金标尚未核实。
+
+核心论文与可借鉴内容（以下是方法启发，不宣称本项目已复现）
+HOLMES, IEEE S&P 2019
+https://arxiv.org/abs/1810.01594
+用可疑信息流关联不同攻击活动，输出高层攻击图；关注前置关系、真实信息流与噪声抑制。
+
+ATLAS, USENIX Security 2021
+https://www.usenix.org/conference/usenixsecurity21/presentation/alsaheel
+结合因果图、语义序列和机器学习恢复攻击故事；其调查阶段给定攻击症状，不能等同于无种子的完整检测。
+
+KAIROS, IEEE S&P 2024
+https://spg.cs.ubc.ca/publication/2024-sp/
+https://github.com/ubc-provenance/kairos
+学习图结构随时间的变化，给事件异常度，再重建攻击摘要。借鉴事件级评分与跨时间关联，不要求立即引入 GNN。
+
+NODLINK, NDSS 2024
+https://www.ndss-symposium.org/ndss-paper/nodlink-an-online-system-for-fine-grained-apt-attack-detection-and-investigation/
+关注有限资源条件下的在线细粒度检测与调查；适合研究子图选择和控制依赖扩张。
+
+Sometimes Simpler is Better, USENIX Security 2025
+https://www.usenix.org/conference/usenixsecurity25/presentation/bilot
+统一重实现与比较多种 PIDS，指出复杂架构、接近满分的论文指标与实际可用性之间存在距离。
+对本项目：加入轻量基线，固定标注与划分，分别评估检索覆盖和最终调查效果。
+
+PIDSMaker, 2026 论文与维护中的开源框架
+https://arxiv.org/abs/2601.22983
+https://github.com/ubc-provenance/PIDSMaker
+https://ubc-provenance.github.io/PIDSMaker/guide/datasets/
+https://huggingface.co/datasets/pidsmaker/datasets
+提供统一流水线、预处理数据和标注。可借用评估与适配，不直接把整个框架塞进比赛镜像。
+文档明确区分：溯源数据主要是攻击节点标注，网络数据可以是事件标注；二者都不自动等同于本赛题物理 ID/TA/步骤分数。
+截至本次核查，数据目录中的 ATLASV2_EDR 约 0.16 GB、270 万事件；这是预处理 EDR 版本，不是所有原始日志的体积。
+
+近期评估审计：补充阅读，注意版本与发表状态
+https://arxiv.org/abs/2608.01454
+How Benchmarks and Evaluation Protocols Shape Conclusions in Provenance-Based Intrusion Detection
+作者页面注明已被 NDSS 2027 接收；公开版本讨论词法新颖性、阈值校准、告警成功与调查价值的差异。
+https://arxiv.org/abs/2609.33532
+Where the Numbers Come From: Auditing Evaluation in Provenance-Based Intrusion Detection
+公开预印本，讨论标注选择与邻域计分如何影响报告数字，不把预印本结论当作领域定论。
+
+本项目接下来的优先顺序（建议，尚未执行）
+先取得 ATLASv2/ATLAS 原始日志及必要金标，补充 NODLINK；再引入 OpTC 端点+网络的完整活动切片。
+先固定来源版本、哈希、标注映射与按攻击活动分组的开发/最终测试划分，再改算法。
+保留正常背景；不只抽攻击时间窗口中的恶意记录。不同版本复用相同攻击计划须分在同一组。
+保留原始文件、行号及事件/实体映射。节点 F1 和物理记录 F1 分开报告，不用邻居命中冒充直接事件命中。
+比较旧版、v8、简单统计基线，统一费用、时间和模型配置；新增调查不能复用不对应的历史模型回答。
+分阶段测候选召回、调查提议、准入拒绝、最终事件精确率/步骤覆盖及费用耗时，先定位损失，再决定是否需要复杂模型。
+当前 v8 的已知缺口包括缺进程创建时的归属失败、候选模式有限，以及单元测试不能证明泛化；这些都需要新数据检验。
+
+本次仅研究和修正文档，没有改生产代码、调用付费模型、安装第三方框架、上传提交包或运行日志内的攻击命令。

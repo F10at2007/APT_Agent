@@ -5,6 +5,7 @@ import re
 from .attack_taxonomy import valid_tactic
 from .corroboration import NETWORK_ACTIONS, expand, unique_termination
 from .detection import INTERPRETER, RISKY_PARENT, basename, external
+from .evidence import interactive_support
 
 
 @dataclass(slots=True)
@@ -115,6 +116,18 @@ def build_prediction(engine, nodes, signal_scores, index_ids, check_deadline=lam
                     signal_scores.get(row.log_id, 0), row.log_id in direct_ids,
                 )
                 candidates[row.log_id] = max(rank, candidates.get(row.log_id, rank))
+        # Only a model-confirmed interactive action (not a C2 daemon by itself)
+        # can open its exact login/ancestry as execution evidence.
+        if node.confidence == 'high' and not any(log_id in c2_signal_ids for log_id in direct_ids):
+            for support in interactive_support(engine, records.values()):
+                for row in [support, *mirrors(support)]:
+                    if row.log_id not in index_ids:
+                        continue
+                    ids[row.log_id] = None
+                    rank = (CONFIDENCE[node.confidence], DIRECT.get(row.action, 3),
+                            signal_scores.get(row.log_id, 0), True)
+                    candidates = ranked.setdefault('TA0002', {})
+                    candidates[row.log_id] = max(rank, candidates.get(row.log_id, rank))
     prediction = {
         "ta_physical_ids": {
             tactic: sorted(candidates, key=lambda item: (candidates[item], item), reverse=True)[:3]

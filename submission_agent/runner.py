@@ -7,12 +7,16 @@ import time
 
 from .agent import APTHunterAgent
 from .detection import FALLBACK_SCORE, detect
-from .gateway import BudgetPool, Gateway, env_float
+from .gateway import BudgetPool, Gateway, contest_budget, env_float
 from .log_engine import LogEngine
+from .investigation import InvestigationBudget, plan_investigations
+from .merging import merge_prediction
 from .orchestrator import cluster_alerts
 from .prediction import EvidenceNode, build_prediction, empty_prediction, validate_prediction
+from .provenance import ProvenanceIndex
 from .records import grouped_index
 from .signals import PRECEDING_LOGIN, strong_signals
+from .tactic_review import TacticReviewer
 
 
 def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction: None):
@@ -46,20 +50,35 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
             )
         ][:48]
         prediction = build_prediction(engine, fallback, scores, index_ids, budget.check, **prediction_options)
+        baseline = prediction
         checkpoint(prediction)
+        provenance = None
+        try:
+            provenance = ProvenanceIndex(engine).build(budget.check)
+            print('[provenance] ' + json.dumps(provenance.stats, sort_keys=True), file=sys.stderr)
+        except Exception as error:
+            print(f'[runner] provenance_error={type(error).__name__}', file=sys.stderr)
         if gateway.models:
-            agent = APTHunterAgent(engine, gateway, budget)
             nodes = []
             all_clusters = cluster_alerts(alerts, max_clusters=4)
             strong_clusters = [c for c in all_clusters if any(a.row.log_id in strong_ids for a in c)]
-            selected_clusters = strong_clusters[:2] if strong_clusters else [c for c in all_clusters if c[0].score >= 6][:2]
-            for cluster in selected_clusters:
+            selected_clusters = (strong_clusters + [c for c in all_clusters if c not in strong_clusters and c[0].score >= 6])[:4]
+            tasks = plan_investigations(selected_clusters, provenance.chains if provenance is not None else [], strong_ids, budget)
+            print(f"[investigations] rule={sum(task.kind == 'rule_cluster' for task in tasks)} "
+                  f"graph={sum(task.kind == 'causal_chain' for task in tasks)}", file=sys.stderr)
+            for task_number, task in enumerate(tasks):
                 if budget.remaining_time(True) <= 1:
                     break
+                task_budget = InvestigationBudget(budget, len(tasks) - task_number)
+                agent = APTHunterAgent(engine, gateway, task_budget)
+                agent.provenance = provenance
                 try:
-                    nodes.extend(agent.investigate(cluster))
+                    if task.kind == 'causal_chain':
+                        nodes.extend(agent.investigate_chain(task.payload))
+                    else:
+                        nodes.extend(agent.investigate(task.payload))
                 except TimeoutError:
-                    break
+                    continue
                 except Exception as error:
                     # One malformed model response must not erase rule evidence
                     # or prevent a different cluster from being investigated.
@@ -67,13 +86,23 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
                     continue
                 if nodes and budget.remaining_time():
                     try:
-                        updated = build_prediction(
-                            engine, [*nodes, *fallback], scores, index_ids, budget.check, **prediction_options,
+                        updated = merge_prediction(
+                            engine, nodes, baseline, scores, index_ids, budget.check, provenance=provenance, **prediction_options,
                         )
                     except (TimeoutError, ValueError):
                         break
                     prediction = updated
                     checkpoint(prediction)
+            if (os.environ.get('AGENT_TACTIC_REVIEW', '0').strip().lower() in {'1', 'true', 'yes'}
+                    and nodes and set(prediction['physical_id_set']) - set(baseline['physical_id_set'])):
+                try:
+                    reviewed = TacticReviewer(engine, gateway, budget).review(prediction, baseline, index_ids)
+                    if reviewed is not prediction:
+                        prediction = reviewed
+                        checkpoint(prediction)
+                except Exception as error:
+                    # An optional tactic review cannot discard the accepted evidence checkpoint.
+                    print(f'[runner] tactic_review_error={type(error).__name__}', file=sys.stderr)
     validate_prediction(prediction, index_ids)
     return prediction, count
 
@@ -105,7 +134,12 @@ def main():
     if not indexes:
         print("[runner] No indexed scenarios", file=sys.stderr)
         return 1
-    pool = BudgetPool(env_float("AGENT_BUDGET_CNY", 3.0, 3.0), env_float("AGENT_TIME_SECONDS", 3300, 3300))
+    try:
+        cap = contest_budget()
+    except ValueError as error:
+        print(f"[runner] {error}", file=sys.stderr)
+        return 1
+    pool = BudgetPool(cap, env_float("AGENT_TIME_SECONDS", 3300, 3300))
     gateway = Gateway.from_env()
     failures = 0
     for number, index in enumerate(indexes):
@@ -140,6 +174,7 @@ def main():
             f"seconds={time.monotonic() - started:.2f} calls={usage.calls} failed_calls={usage.failed_requests} "
             f"prompt_tokens={usage.prompt} completion_tokens={usage.completion} "
             f"estimated_prompt_tokens={usage.estimated_prompt} estimated_completion_tokens={usage.estimated_completion} "
+            f"truncated_responses={usage.truncated_responses} "
             f"cost_cny={budget.spent:.6f}",
             file=sys.stderr,
         )
