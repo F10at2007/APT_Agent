@@ -1,8 +1,0 @@
-{
-  "rule_name": "Scheduled PowerShell Execution Review",
-  "severity": "medium",
-  "matched_log_id": "ops:powershell:3",
-  "host": "OPS-APP01.corp.example",
-  "timestamp": "2025-04-14T06:30:01+00:00",
-  "summary": "Manual review of a PowerShell process launched by a Windows service."
-}

@@ -1,8 +1,0 @@
-{
-  "rule_name": "Encoded PowerShell Execution Review",
-  "severity": "medium",
-  "matched_log_id": "otrf:empire_smbexec_dcerpc_smb_svcctl_2020-09-20025716.json:1029",
-  "host": "WORKSTATION6.theshire.local",
-  "timestamp": "2020-09-20T06:57:48.024000+00:00",
-  "summary": "Review encoded process execution and surrounding records. Validate both suspicious and benign explanations."
-}
