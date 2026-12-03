@@ -1,6 +1,7 @@
 """Combine independent observations into higher-confidence defensive detections."""
 from collections import defaultdict
 from dataclasses import replace
+import os
 import re
 
 from .corroboration import account, expand, process_start, unique_termination
@@ -106,6 +107,8 @@ def writable_descendants(engine, anchor, folder, interpreters, add, check_deadli
 
 
 def strong_signals(engine, alerts, check_deadline):
+    if os.environ.get("DISABLE_LEGACY_SIGNALS", "").strip() == "1":
+        return []
     matches = {}
 
     def add(row, score, tactics, reason):

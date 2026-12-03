@@ -1,26 +1,30 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
-from threading import Thread
+from threading import Barrier, Event, Thread
 from unittest import TestCase
 from unittest.mock import patch
 
 import httpx
 
-from submission_agent.agent import APTHunterAgent, read_nodes, render
+from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, compact_history,
+                                    incident_record_ids, message_bytes, read_nodes, read_verdict, render)
 from submission_agent.corroboration import expand, same_action, unique_termination
-from submission_agent.detection import Alert
+from submission_agent.detection import Alert, evaluate
 from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, parse_models
 from submission_agent.log_engine import LogEngine, ROW_VALUES
 from submission_agent.orchestrator import cluster_alerts
-from submission_agent.prediction import EvidenceNode, build_prediction, empty_prediction, validate_prediction
-from submission_agent.records import HostAliases, LogRecord, file_records, grouped_index, parse, source_type
-from submission_agent.runner import main
+from submission_agent.prediction import (EvidenceNode, build_prediction, empty_prediction, supported_tactics,
+                                         validate_prediction)
+from submission_agent.records import HostAliases, LogRecord, file_records, grouped_index, parse, source_type, syslog
+from submission_agent.runner import contest_budget, main
 from submission_agent.signals import PRECEDING_LOGIN, strong_signals
 
 TRAIN = Path(__file__).resolve().parents[1] / "data" / "train"
@@ -177,7 +181,7 @@ class EvidenceTests(TestCase):
 
     def test_long_lived_confirmed_process_still_stops_at_pid_reuse(self):
         start = row("start", "ecar", ts=100, action="create", pid="42", image="/opt/worker")
-        stop = row("stop", "ecar", ts=44000, action="terminate", pid="42", image=start.image)
+        stop = row("stop", "ecar", ts=start.ts + 12 * 3600, action="terminate", pid="42", image=start.image)
         reuse = row("reuse", "ecar", ts=200, action="create", pid="42", image="/opt/other")
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(record) for record in [start, stop]])
@@ -352,33 +356,50 @@ class EvidenceTests(TestCase):
         validate_prediction(empty_prediction(), set())
         content = json.dumps({"nodes":[{"verdict":"malicious","confidence":"high",
                                        "tactic_ids":["TA0112","invalid"],"supporting_log_ids":["pr-0","pr-fake"]}]})
-        self.assertEqual(read_nodes(content, ids), [EvidenceNode(["pr-0"], ["TA0112"], "high")])
+        self.assertEqual(read_nodes(content, ids), [])
 
 
 class BudgetTests(TestCase):
     def test_model_priority_and_effort(self):
         names = ["deepseek-v4-pro","glm-5.3","glm-5.3-flash","hy4-flash","deepseek-v4.1-flash","hy4"]
         models = parse_models(json.dumps(names))
-        self.assertEqual([item.name for item in models],
-                         ["hy4-flash","glm-5.3-flash","deepseek-v4.1-flash","hy4","glm-5.3","deepseek-v4-pro"])
+        fast = [("deepseek-v4.1-flash", "low"), ("glm-5.3-flash", "low"), ("hy4-flash", "low"),
+                ("hy4", "low"), ("glm-5.3", "low")]
+        strong = [("glm-5.3", "low"), ("hy4", "low"), ("deepseek-v4.1-flash", "low"),
+                  ("glm-5.3-flash", "low"), ("hy4-flash", "low")]
+        gateway = Gateway("http://localhost", "test", models)
+        self.assertEqual([(model.name, model.effort) for model in gateway.routes["fast"]], fast)
+        self.assertEqual([(model.name, model.effort) for model in gateway.routes["strong"]], strong)
+        self.assertEqual([(model.input_rate, model.output_rate) for model in models],
+                         [(2, 8), (.8, 2.8), (.5, 2), (6, 18), (8, 28)])
         self.assertEqual(parse_models("glm-5.3")[0].effort, "low")
-        self.assertEqual(parse_models('"deepseek-v4.1-flash"')[0].effort, "none")
-        self.assertTrue(all(model.effort in model.supported_efforts for model in models))
+        for route in gateway.routes.values():
+            self.assertTrue(all(model.effort in model.supported_efforts for model in route))
+            self.assertTrue(all(model.effort != "none" for model in route if model.name.startswith("glm-")))
         self.assertNotIn("none", models[1].supported_efforts)
         self.assertEqual(models[0].supported_efforts, ALL_EFFORTS)
+
+    def test_contest_budget_defaults_and_ceiling(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertAlmostEqual(contest_budget(3), 2.70)
+            self.assertAlmostEqual(contest_budget(21), 18.90)
+        with patch.dict(os.environ, {"AGENT_BUDGET_CNY": "999"}):
+            self.assertEqual(contest_budget(21), 20)
 
     def test_dynamic_pool_and_exhaustion(self):
         now = [0.]
         pool = BudgetPool(clock=lambda: now[0])
         first = pool.allocate(21)
-        self.assertAlmostEqual(first.cap, 3/21)
+        self.assertAlmostEqual(first.cap, 1.5 * 3/21)
         self.assertAlmostEqual(first.deadline, 3300/21)
+        self.assertAlmostEqual(pool.allocate(21, concurrency=2).deadline, 2 * 3300/21)
         pool.spent = 2.5
         now[0] = 3200
         second = pool.allocate(10)
-        self.assertAlmostEqual(second.cap, .05)
+        self.assertAlmostEqual(second.cap, .075)
         self.assertAlmostEqual(second.remaining_time(), 10)
-        self.assertFalse(second.admits(.051))
+        self.assertFalse(second.admits(.076))
+        self.assertEqual(pool.allocate(1, concurrency=4).deadline, pool.deadline)
         now[0] = 3300
         self.assertFalse(second.admits(0))
 
@@ -399,20 +420,122 @@ class BudgetTests(TestCase):
         budget = BudgetPool().allocate(21)
         self.assertEqual(gateway.complete([], [], budget)[0], 1)
         self.assertEqual(waits, [.5])
-        self.assertEqual([request["model"] for request in requests], ["hy4-flash","hy4-flash","glm-5.3-flash"])
+        self.assertEqual([request["model"] for request in requests], ["glm-5.3-flash","glm-5.3-flash","hy4-flash"])
         self.assertTrue(all("thinking" not in request and request["reasoning_effort"] == "low" for request in requests))
         self.assertEqual((budget.counters.calls, budget.counters.failed_requests, budget.counters.prompt,
                           budget.counters.completion), (3, 2, 100, 60))
         self.assertGreater(budget.counters.estimated_prompt, 0)
         self.assertIsNone(gateway.complete([], [], BudgetPool(cap=0).allocate(1)))
 
+    def test_larger_verifier_budget_applies_to_both_attempts_only(self):
+        limits = []
+        def send(body, timeout):
+            limits.append(body["max_tokens"])
+            return {"choices":[{"message":{"content":"{}"}}],
+                    "usage":{"prompt_tokens":20,"completion_tokens":2}}
+        with patch.dict(os.environ, {"AGENT_VERIFIER_OUTPUT_TOKENS":"8192"}):
+            gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"), send=send)
+        budget = BudgetPool().allocate(1)
+        for stage in ("triage","explorer","verifier","verifier","audit"):
+            gateway.complete([], [], budget, stage=stage, single_attempt=True,
+                             tier="fast" if stage=="explorer" else "strong")
+        self.assertEqual(limits, [4096,4096,8192,8192,4096])
+
+    def test_verifier_length_retries_with_lower_effort_and_full_output_limit(self):
+        for model, effort in (("deepseek-v4.1-flash", "none"), ("glm-5.3", "low")):
+            with self.subTest(model=model):
+                requests = []
+
+                def send(body, timeout):
+                    requests.append((body["max_tokens"], body["reasoning_effort"], timeout))
+                    reason = "length" if len(requests) == 1 else "stop"
+                    return {"choices": [{"finish_reason": reason, "message": {"content": "{}"}}]}
+
+                gateway = Gateway("https://example.test", "test", parse_models(model),
+                                  send=send, sleep=lambda _: None)
+                budget = BudgetPool().allocate(1)
+                self.assertEqual(gateway.complete([], [], budget, tier="strong", stage="verifier"),
+                                 (0, {"content": "{}"}))
+                self.assertEqual(requests, [(4096, "low", 90), (6144, effort, 90)])
+                self.assertEqual(budget.stages["verifier"].truncated, 1)
+                self.assertEqual(budget.counters.failed_requests, 1)
+
+    def test_gateway_reserves_in_flight_cost_across_scenes(self):
+        entered, release = Event(), Event()
+
+        def send(_body, _timeout):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {"usage": {"prompt_tokens": 100, "completion_tokens": 100},
+                    "choices": [{"message": {"content": "{}"}}]}
+
+        gateway = Gateway("https://example.test", "test", parse_models("deepseek-v4.1-flash"), send=send)
+        pool = BudgetPool(cap=.05)
+        first, second = pool.allocate(1), pool.allocate(1)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(gateway.complete, [], [], first)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertIsNone(gateway.complete([], [], second))
+            finally:
+                release.set()
+            self.assertIsNotNone(pending.result())
+        self.assertIsNotNone(gateway.complete([], [], second))
+        self.assertAlmostEqual(pool.spent, .002)
+        self.assertAlmostEqual(pool.in_flight, 0)
+
+    def test_resource_copy_drops_persistence_only_without_persistence_evidence(self):
+        resource = row("resource", "ecar", action="file_write", target=r"C:\data\locale\values.pri")
+        operation = row("operation", "ecar", action="create",
+                        command=r'transfer "C:\temporary\values.pri" "C:\data\locale\values.pri"')
+        termination = row("stop", "ecar", action="terminate")
+        node = EvidenceNode(["resource"], ["TA0002", "TA0003", "TA0005"], "high")
+        self.assertEqual(supported_tactics(node, [resource, operation, termination], set()), {"TA0002", "TA0005"})
+        self.assertEqual(supported_tactics(node, [operation], set()), {"TA0002", "TA0005"})
+        for target in (r"C:\programs\Startup\values.mui", "/etc/systemd/system/values.json",
+                       "/home/user/.ssh/values.ini"):
+            self.assertIn("TA0003", supported_tactics(node, [replace(resource, target=target)], set()))
+        self.assertIn("TA0003", supported_tactics(node, [
+            resource, row("service", "security", action="service"),
+        ], set()))
+        self.assertIn("TA0003", supported_tactics(node, [
+            replace(operation, command=operation.command + " and register scheduled-task"),
+        ], set()))
+        startup = replace(operation, image="/opt/service", command="/opt/service")
+        self.assertNotIn("TA0003", supported_tactics(node, [startup, termination], set()))
+
+    def test_cross_host_observations_require_endpoint_and_session_links(self):
+        flow = row("flow", "ecar", ts=100, action="flow", src_ip="10.0.0.1", dst_ip="10.0.0.2")
+        entry = replace(row("entry", "security", ts=104, action="login", src_ip="10.0.0.1",
+                            dst_ip="10.0.0.2", user="LAB\\user", logon_id="42"), canonical_host="remote")
+        child = replace(entry, log_id="child", action="create", ts=105, src_ip="", dst_ip="")
+        unrelated = replace(child, log_id="unrelated", logon_id="43")
+        isolated = replace(entry, log_id="isolated", canonical_host="other", src_ip="10.0.0.3")
+        seen = {r.log_id: r for r in (flow, entry, child, unrelated, isolated)}
+        self.assertEqual(incident_record_ids([flow], seen), {"flow", "entry", "child"})
+        self.assertEqual(incident_record_ids([], seen), set(seen))
+
+    def test_verified_novel_images_recover_attributed_session_bootstrap(self):
+        rows = {
+            r.log_id: r for r in (row("login", "ecar", action="login"),
+                                 row("first", "ecar", action="create", image="/opt/first"),
+                                 row("next", "ecar", action="create", image="/opt/next"))
+        }
+        packet = {"candidate_nodes": [], "rare_sessions": [
+            {"bootstrap_ids": ["login"], "row_meta": {"first": [1, 1], "next": [1, 1]}}
+        ]}
+        added = [{"supporting_log_ids": [key], "tactic_ids": ["TA0002"]} for key in ("first", "next")]
+        self.assertEqual(len(read_verdict(render({"add": added[:1]}), packet, rows)), 1)
+        self.assertEqual(read_verdict(render({"add": added}), packet, rows)[-1],
+                         EvidenceNode(["login"], ["TA0002"], "high"))
+
     def test_function_call_then_confirm_known_id(self):
         anchor = row("pr-a", "ecar", ts=100, action="create", pid="10")
         responses = iter((
             {"tool_calls":[{"id":"test-1","type":"function",
                             "function":{"name":"inspect_logs","arguments":'{"ids":["pr-a"],"include_raw":false}'}}]},
-            {"content":json.dumps({"nodes":[{"verdict":"malicious","confidence":"high",
-                        "tactic_ids":["TA0002"],"supporting_log_ids":["pr-a","pr-forged"]}]})},
+            {"content":json.dumps({"nodes":[{"confidence":"high", "rationale":"Observed launch",
+                        "tactic_ids":["TA0002"],"supporting_log_ids":["pr-a"]}]})},
         ))
         def sender(body, timeout):
             if body["messages"][-1]["role"] == "tool":
@@ -422,12 +545,17 @@ class BudgetTests(TestCase):
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(anchor)])
             agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(21))
-            self.assertEqual(agent.investigate([Alert(anchor, 8, ("TA0002",), ("test signal",))]),
-                             [EvidenceNode(["pr-a"], ["TA0002"], "high")])
+            candidates, seen = agent.investigate([Alert(anchor, 8, ("TA0002",), ("test signal",))])
+            self.assertEqual([item.node for item in candidates], [EvidenceNode(["pr-a"], ["TA0002"], "high")])
+            self.assertEqual(set(seen), {"pr-a"})
 
     def test_local_http_gateway_and_runner_end_to_end(self):
         expected = "pr-one"
         requests = []
+
+        def node(log_id, confidence="high", **extra):
+            return {"confidence": confidence, "tactic_ids": ["TA0002"], "supporting_log_ids": [log_id],
+                    "rationale": "Process linked to the investigated launch", **extra}
 
         class Stub(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -436,17 +564,29 @@ class BudgetTests(TestCase):
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, payload))
-                if len(requests) <= 2:
-                    mode = "process_tree" if len(requests) == 1 else "host_activity"
+                turn = len(requests)
+                if turn == 1:
+                    message = {"content": json.dumps({"leads": [
+                        {"lead_id": "launch", "anchor_ids": [expected], "focus": "Trace the launch chain"}
+                    ]})}
+                elif turn == 2:
+                    mode = "process_tree"
                     message = {"tool_calls":[{"id":mode,"type":"function","function":{
                         "name":"inspect_logs", "arguments":json.dumps({
                             "anchor":expected, "mode":mode, "window_seconds":120})}}]}
+                elif turn == 3:
+                    message = {"content": json.dumps({"nodes": [node(expected), node("pr-child", "medium"),
+                                                                 node("pr-other"), node("pr-later", "medium")]})}
                 else:
-                    nodes = [{"verdict":"malicious", "confidence":"high",
-                              "tactic_ids":["TA0002","TA0112","TA0002"],
-                              "supporting_log_ids":[log_id, log_id, "pr-invented"]}
-                             for log_id in (expected, "pr-child", "pr-other", "pr-later")]
-                    message = {"content":json.dumps({"nodes":nodes})}
+                    packet = json.loads(payload["messages"][1]["content"])
+                    picked = {candidate["supporting_log_ids"][0]: candidate["cid"]
+                              for candidate in packet["candidate_nodes"]}
+                    message = {"content": json.dumps({
+                        "keep": [{"cid": picked[log_id], "tactic_ids": ["TA0002"]}
+                                 for log_id in (expected, "pr-child")],
+                        "add": [{"supporting_log_ids": ["pr-later"], "tactic_ids": ["TA0002"]},
+                                {"supporting_log_ids": ["pr-invented"], "tactic_ids": ["TA0002"]}],
+                    })}
                 response = json.dumps({"choices":[{"message":message}],
                                        "usage":{"prompt_tokens":300,"completion_tokens":50}}).encode()
                 self.send_response(200)
@@ -477,14 +617,23 @@ class BudgetTests(TestCase):
             index = {record[0]:{"filepath":"data/endpoint/ecar.json","linenumber":line}
                      for line, record in enumerate(records, 1)}
             index["pr-mirror"] = {"filepath":"data/endpoint/sysmon.xml","linenumber":1}
+            security = path.parent / "security.xml"
+            security.write_text('<Event><System><EventID>1102</EventID>'
+                                '<TimeCreated SystemTime="2023-11-14T22:13:30Z"/>'
+                                '<Computer>endpoint</Computer></System></Event>', encoding="utf-8")
+            index["pr-clear"] = {"filepath": "data/endpoint/security.xml", "linenumber": 1}
             (directory / "Label_Index.json").write_text(json.dumps(index), encoding="utf-8")
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with patch.dict(os.environ, {"DATA_PATH":str(root / "data"), "ANSWER_PATH":str(root / "answer"),
+                def confirmed(_engine, alerts, _check):
+                    return [alert for alert in alerts if alert.row.log_id == "pr-clear"]
+
+                with patch("submission_agent.runner.strong_signals", side_effect=confirmed), \
+                     patch.dict(os.environ, {"DATA_PATH":str(root / "data"), "ANSWER_PATH":str(root / "answer"),
                                              "OPENAI_BASE_URL":f"http://127.0.0.1:{server.server_port}/v1",
-                                             "OPENAI_API_KEY":"test-only", "OPENAI_MODEL":'["glm-5.3-flash"]',
-                                             "AGENT_TIME_SECONDS":"60", "AGENT_BUDGET_CNY":"3"}):
+                                             "OPENAI_API_KEY":"test-only", "OPENAI_MODEL":'["deepseek-v4.1-flash","glm-5.3"]',
+                                             "AGENT_TIME_SECONDS":"120", "AGENT_BUDGET_CNY":"3"}):
                     stderr = StringIO()
                     with redirect_stderr(stderr):
                         self.assertEqual(main(), 0)
@@ -493,20 +642,53 @@ class BudgetTests(TestCase):
                 thread.join()
             result = json.loads((root / "answer/sample/predict.json").read_text(encoding="utf-8"))
         validate_prediction(result, set(index))
-        self.assertEqual(set(result["physical_id_set"]), set(index))
-        self.assertEqual(set(result["ta_physical_ids"]), {"TA0002", "TA0112"})
-        self.assertTrue(all(len(ids) == len(set(ids)) == 3 for ids in result["ta_physical_ids"].values()))
-        self.assertEqual(len(requests), 3)
-        first = json.loads(requests[0][1]["messages"][1]["content"])
+        # A successful verifier must not be overridden by the offline fallback.
+        self.assertEqual(set(result["physical_id_set"]), set(index) - {"pr-other", "pr-clear"})
+        self.assertEqual(set(result["ta_physical_ids"]), {"TA0002"})
+        self.assertNotIn("TA0005", result["ta_physical_ids"])
+        self.assertEqual(len(result["ta_physical_ids"]["TA0002"]), 3)
+        self.assertEqual(len(requests), 5)
+        self.assertNotIn("tools", requests[0][1])
+        first = json.loads(requests[1][1]["messages"][1]["content"])
         self.assertTrue({"pr-child", "pr-other", "pr-later"} <= {record["log_id"] for record in first["context"]})
-        self.assertIn("pr-child", requests[1][1]["messages"][-1]["content"])
-        self.assertIn("pr-other", requests[2][1]["messages"][-1]["content"])
-        self.assertIn("calls=3 failed_calls=0 prompt_tokens=900 completion_tokens=150", stderr.getvalue())
-        self.assertIn("cost_cny=0.001140", stderr.getvalue())
+        self.assertEqual({tool["function"]["name"] for tool in requests[1][1]["tools"]},
+                         {"inspect_logs", "search_logs", "trace_lateral", "expand_subgraph"})
+        self.assertIn("pr-child", requests[2][1]["messages"][-2]["content"])
+        self.assertNotIn("tools", requests[2][1])
+        packet = json.loads(requests[3][1]["messages"][1]["content"])
+        self.assertEqual({node["confidence"] for node in packet["candidate_nodes"]}, {"high", "medium"})
+        self.assertEqual([item['log_id'] for item in packet['confirmed_anchors']], ['pr-clear'])
+        self.assertEqual(set(packet["records"]), set(index) - {"pr-mirror", "pr-clear"})
+        self.assertNotIn("tools", requests[3][1])
+        self.assertEqual(requests[3][1]["response_format"], {"type": "json_object"})
+        self.assertEqual([body["model"] for _, body in requests],
+                         ["glm-5.3"] + ["deepseek-v4.1-flash"] * 2 + ["glm-5.3","deepseek-v4.1-flash"])
+        self.assertIn("calls=5 failed_calls=0 prompt_tokens=1500 completion_tokens=250", stderr.getvalue())
+        self.assertIn("Independently review",requests[4][1]["messages"][0]["content"])
         for route, body in requests:
             self.assertEqual(route, "/v1/chat/completions")
             self.assertEqual(body["reasoning_effort"], "low")
             self.assertNotIn("thinking", body)
+
+    def test_runner_processes_scenarios_concurrently_before_marking_done(self):
+        gate = Barrier(2, timeout=5)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data, answers = root / "data", root / "answers"
+            for name in ("first", "second"):
+                (data / name).mkdir(parents=True)
+                (data / name / "Label_Index.json").write_text("[]", encoding="utf-8")
+
+            def analyze(_index, _data, _gateway, _budget, _checkpoint):
+                gate.wait()
+                self.assertFalse((answers / "done.txt").exists())
+                return empty_prediction(), 0
+
+            with patch.dict(os.environ, {"DATA_PATH": str(data), "ANSWER_PATH": str(answers)}, clear=True), \
+                    patch("submission_agent.runner.analyze", side_effect=analyze), redirect_stderr(StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertTrue((answers / "done.txt").exists())
+            self.assertEqual(len(list(answers.glob("*/predict.json"))), 2)
 
     def test_runner_writes_only_contract_files_when_scenario_fails(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -531,7 +713,7 @@ class BudgetTests(TestCase):
         fallback = {"ta_physical_ids": {"TA0002": ["pr-real"]}, "physical_id_set": ["pr-real"]}
 
         def fail_late(index, data_dir, gateway, budget, checkpoint):
-            self.assertLessEqual(budget.pool.cap, 3.0)
+            self.assertEqual(budget.pool.cap, 20.0)
             checkpoint(fallback)
             self.assertEqual(json.loads((answer / 'sample' / 'predict.json').read_text()), fallback)
             self.assertFalse((answer / 'done.txt').exists())
@@ -556,7 +738,7 @@ class BudgetTests(TestCase):
         fallback = {'ta_physical_ids': {'TA0002': ['pr-real']}, 'physical_id_set': ['pr-real']}
         checkpoints = []
 
-        def investigate(cluster):
+        def investigate(alerts, strong):
             self.assertEqual(checkpoints, [fallback])
             raise ValueError('Malformed upstream response')
 
@@ -571,7 +753,7 @@ class BudgetTests(TestCase):
                     patch.object(runner_mod, 'strong_signals', return_value=[alert]), \
                     patch.object(runner_mod, 'build_prediction', return_value=fallback), \
                     patch.object(runner_mod, 'APTHunterAgent') as agent:
-                agent.return_value.investigate.side_effect = investigate
+                agent.return_value.run.side_effect = investigate
                 result, count = runner_mod.analyze(index, root / 'data',
                     Gateway('https://example.test', 'k', parse_models('hy4-flash')),
                     BudgetPool().allocate(1), checkpoints.append)
@@ -609,7 +791,7 @@ class BudgetTests(TestCase):
         ]
         responses = iter((
             {"tool_calls": many_calls},
-            {"content": 'Analysis complete.\n```json\n{"nodes":[{"verdict":"malicious","confidence":"high","tactic_ids":["TA0002"],"supporting_log_ids":["pr-a"]}]}\n```\nDone.'},
+            {"content": 'Analysis complete.\n```json\n{"nodes":[{"confidence":"high","rationale":"Observed launch","tactic_ids":["TA0002"],"supporting_log_ids":["pr-a"]}]}\n```\nDone.'},
         ))
 
         def sender(body, timeout):
@@ -623,8 +805,8 @@ class BudgetTests(TestCase):
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(anchor)])
             agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(21))
-            self.assertEqual(agent.investigate([Alert(anchor, 8, ("TA0002",), ("test",))]),
-                             [EvidenceNode(["pr-a"], ["TA0002"], "high")])
+            candidates, _ = agent.investigate([Alert(anchor, 8, ("TA0002",), ("test",))])
+            self.assertEqual([item.node for item in candidates], [EvidenceNode(["pr-a"], ["TA0002"], "high")])
         self.assertEqual(
             read_nodes('Here is the result: {"nodes":[{"verdict":"malicious","confidence":"high","tactic_ids":["TA0005"],"supporting_log_ids":["pr-a"]}]} thanks', {"pr-a"}),
             [EvidenceNode(["pr-a"], ["TA0005"], "high")],
@@ -655,6 +837,8 @@ class BudgetTests(TestCase):
             models = parse_models('["deepseek-flash"]')
             self.assertEqual([m.name for m in models], ["deepseek-flash"])
             self.assertEqual(models[0].effort, "low")
+            gateway = Gateway("http://localhost", "test", models)
+            self.assertEqual(gateway.routes["strong"], gateway.routes["fast"])
 
     def test_ecar_syslog_login_corroboration_and_ambiguity(self):
         a = row("pr-e", "ecar", ts=100, action="login", user="sarah.oconnell")
@@ -702,7 +886,7 @@ class BudgetTests(TestCase):
         def capture(messages, *_args, **_kwargs):
             data = json.loads(messages[1]["content"])
             captured.append(data)
-            evidence = {"verdict": "malicious", "confidence": "high", "tactic_ids": ["TA0102"],
+            evidence = {"rationale": "Configuration was queried", "confidence": "high", "tactic_ids": ["TA0102"],
                         "supporting_log_ids": ["last"]}
             return 0, {"content": json.dumps({"nodes": [evidence]})}
 
@@ -711,19 +895,20 @@ class BudgetTests(TestCase):
             sessions = engine.host_rare_sessions(daemon, per_session=2)
             self.assertEqual(len(sessions), 1)
             session = sessions[0]
-            self.assertEqual((session["session_key"], session["user"], session["event_count"]), ("session:50", "alex", 3))
+            self.assertEqual((session["session_key"], session["user"], session["event_count"]), ("session:50", "alex", 4))
             self.assertEqual((session["start_ts"], session["end_ts"]), (991, 1010))
             self.assertEqual([r.log_id for r in session["rows"]], ["login", "first"])
             self.assertFalse(engine.host_rare_sessions(row("sensor", "zeek_ssl", ts=1000)))
             agent = APTHunterAgent(engine, Gateway("", "", []), BudgetPool().allocate(1))
             agent.gateway.complete = capture
             with patch.object(engine, "process_tree") as tree:
-                nodes = agent.investigate([Alert(daemon, 10, (), ()), Alert(flow, 11, (), ())])
+                nodes, _ = agent.investigate([Alert(daemon, 10, (), ()), Alert(flow, 11, (), ())])
                 tree.assert_not_called()
-            self.assertEqual(nodes, [EvidenceNode(["last"], ["TA0102"], "high")])
+            self.assertEqual([item.node for item in nodes], [EvidenceNode(["last"], ["TA0102"], "high")])
             initial = captured[0]
             self.assertEqual([r["log_id"] for r in initial["rare_sessions"][0]["rows"]], ["login", "first", "last"])
-            self.assertLessEqual(len(initial["context"]) + len(initial["rare_sessions"][0]["rows"]), 24)
+            self.assertLessEqual(len(initial["context"]) + len(initial["rare_sessions"][0]["rows"]),
+                                 INITIAL_CONTEXT_ROWS)
             seen = {"daemon": daemon}
             tool = agent._inspect({"anchor": daemon.log_id, "mode": "rare_sessions"}, seen)
             self.assertEqual([r["log_id"] for r in tool["rare_sessions"][0]["rows"]], ["login", "first", "last"])
@@ -758,32 +943,580 @@ class BudgetTests(TestCase):
         alert = evaluate(routine, count=1, target_count=1)
         self.assertLess(alert.score, 4)
 
-    def test_runner_skips_weak_clusters_when_strong_cluster_exists(self):
-        from submission_agent import runner as runner_mod
+    def test_failed_triage_includes_high_scoring_other_host(self):
         strong_row = row("pr-strong", "ecar", ts=100, action="create", pid="11")
         weak_row = row("pr-weak", "ecar", ts=500, action="create", pid="22")
         weak_row.canonical_host = "other.lab"
-        seen_clusters = []
+        strong = Alert(strong_row, 11, ("TA0002",), ("strong",))
+        weak = Alert(weak_row, 8, ("TA0002",), ("weak",))
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in (strong_row, weak_row)])
+            gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
+            agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1))
+            with patch.object(gateway, "complete", return_value=None), \
+                    patch.object(agent, "investigate", return_value=([], {})) as explore:
+                self.assertEqual(agent.run([weak, strong], [strong]), [])
+            self.assertEqual([[a.row.log_id for a in call.args[0]] for call in explore.call_args_list],
+                             [["pr-strong"], ["pr-weak"]])
 
-        class StubAgent:
-            def __init__(self, engine, gateway, budget):
-                pass
-            def investigate(self, cluster):
-                seen_clusters.append([a.row.log_id for a in cluster])
-                return []
+    def test_triage_can_end_benign_scene_without_exploring(self):
+        alert = Alert(row("pr-job", "syslog", ts=100, action="scheduled_command"), 7, (), ("rare task",))
+        budget = BudgetPool().allocate(1)
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(alert.row)])
+            response = {"choices": [{"message": {"content": '{"leads":[]}'}}]}
+            with patch.object(Gateway, "_send", return_value=response) as send:
+                gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
+                self.assertEqual(APTHunterAgent(engine, gateway, budget).run([alert], []), [])
+            self.assertEqual(set(budget.stages), {"triage"})
+            self.assertEqual(send.call_count, 1)
 
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "data").mkdir()
-            (root / "Label_Index.json").write_text(json.dumps({
-                "pr-strong": {"filepath": "data/a/ecar.json", "linenumber": 1},
-                "pr-weak": {"filepath": "data/b/ecar.json", "linenumber": 1},
-            }), encoding="utf-8")
-            with patch.object(runner_mod, "LogEngine") as mock_engine, \
-                 patch.object(runner_mod, "detect", return_value=[Alert(weak_row, 8, ("TA0002",), ("weak",)), Alert(strong_row, 10, ("TA0002",), ("strong",))]), \
-                 patch.object(runner_mod, "strong_signals", return_value=[Alert(strong_row, 11, ("TA0002",), ("strong",))]), \
-                 patch.object(runner_mod, "APTHunterAgent", StubAgent):
-                mock_engine.return_value.__enter__.return_value.by_ids.return_value = []
-                gw = Gateway("https://example.test", "k", parse_models("hy4-flash"))
-                runner_mod.analyze(root / "Label_Index.json", root / "data", gw, BudgetPool().allocate(1))
-        self.assertEqual(seen_clusters, [["pr-strong"]])
+    def test_parallel_leads_keep_triage_order_and_verifier_window(self):
+        now = [0.0]
+        budget = BudgetPool(seconds=150, clock=lambda: now[0]).allocate(1)
+        alerts = [Alert(replace(row(f"pr-{i}", "ecar", ts=100 + i, action="create"),
+                                canonical_host=f"host-{i}"), 8, (), ("alert",)) for i in range(2)]
+        gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
+
+        def complete(_messages, _tools, _budget, **options):
+            if options["stage"] == "triage":
+                return 0, {"content": json.dumps({"leads": [
+                    {"lead_id": str(i), "anchor_ids": [alert.row.log_id], "focus": "launch"}
+                    for i, alert in enumerate(alerts)
+                ]})}
+            self.assertEqual(options["tier"], "strong")
+            self.assertEqual(budget.remaining_time(True), 90)
+            packet = json.loads(_messages[-1]["content"])
+            self.assertEqual([node["lead_id"] for node in packet["candidate_nodes"]], ["0", "1"])
+            return 0, {"content": '{"keep":[],"add":[]}'}
+
+        ready = Barrier(2, timeout=5)
+
+        def investigate(anchors, *_):
+            self.assertGreater(budget.remaining_time(True, protect=True), 1)
+            anchor = anchors[0].row
+            with agent._request_window(20 + anchor.ts - 100):
+                ready.wait()
+                self.assertEqual(budget.request_deadline, 20 + anchor.ts - 100)
+            return [Candidate(EvidenceNode([anchor.log_id], ["TA0002"], "high"), "Observed event")], {
+                anchor.log_id: anchor,
+            }
+
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(alert.row) for alert in alerts])
+            agent = APTHunterAgent(engine, gateway, budget)
+            with patch.object(gateway, "complete", side_effect=complete) as requests, \
+                    patch.object(agent, "investigate", side_effect=investigate) as explored:
+                self.assertEqual(agent.run(alerts, []), [])
+            self.assertEqual(explored.call_count, 2)
+            self.assertEqual(requests.call_count, 2)
+            self.assertIsNone(budget.request_deadline)
+
+    def test_explorer_finalizes_with_less_than_twenty_protected_seconds(self):
+        budget = BudgetPool(seconds=115, clock=lambda: 0).allocate(1)
+        anchor = Alert(row("anchor", "ecar", ts=100, action="create"), 8, (), ("alert",))
+        gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
+        agent = APTHunterAgent(None, gateway, budget)
+        with patch.object(agent, "_initial_context", return_value=([], [])), \
+                patch.object(gateway, "complete", return_value=(0, {"content": '{"nodes":[]}'})) as complete:
+            nodes, _ = agent.investigate([anchor])
+        self.assertEqual(nodes, [])
+        complete.assert_called_once()
+        self.assertEqual(complete.call_args.args[1], [])
+        self.assertTrue(complete.call_args.kwargs["json_mode"])
+
+    def test_summary_search_and_trace_across_hosts(self):
+        anchor = row("origin", "ecar", ts=100, action="flow", user="LAB\\Alex",
+                     src_ip="10.0.0.1", dst_ip="10.0.0.2", dst_port="445")
+        nearby = replace(row("peer-login", "security", ts=106, action="login", user="Alex@LAB",
+                             src_ip="10.0.0.1", dst_ip="10.0.0.2"), canonical_host="peer.lab")
+        cmd = replace(row("peer-command", "ecar", ts=109, action="create", pid="7", user="alex",
+                          image="/opt/worker", command="worker ReadConfig"), canonical_host="peer.lab")
+        mirror = replace(cmd, log_id="peer-mirror", source_type="sysmon", ts=107, image="/OPT/WORKER")
+        task = replace(nearby, log_id="peer-task", action="task", ts=110, src_ip="", dst_ip="", user="")
+        outside = replace(cmd, log_id="late", ts=8000)
+        same_host = replace(cmd, log_id="origin-command", canonical_host=anchor.canonical_host)
+        external = row("external", "zeek_conn", ts=104, action="conn", src_ip="10.0.0.1",
+                       dst_ip="1.1.1.1", dst_port="443")
+        cert = row("certificate", "zeek_x509", ts=105, action="x509", target="CN=Peer", detail="CN=Peer")
+        alerts = [Alert(anchor, 11, ("TA0011",), ("signal",)), Alert(cmd, 8, ("TA0002",), ("anomaly",))]
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(r) for r in
+                            [anchor, nearby, cmd, mirror, task, outside, same_host, external, cert]])
+            summary = engine.scene_summary(alerts, {"origin"})
+            self.assertEqual({item["host"]: item["total"] for item in summary["hosts"]},
+                             {"node.lab": 4, "peer.lab": 5})
+            self.assertTrue(summary["host_alert_clusters"]["node.lab"][0]["strong"])
+            self.assertFalse(summary["host_alert_clusters"]["peer.lab"][0]["strong"])
+            self.assertEqual({item["log_id"] for item in summary["external_targets"]}, {"external", "certificate"})
+            self.assertEqual(summary["remote_access"][0]["log_id"], "peer-login")
+            self.assertEqual([r.log_id for r in engine.search_logs(keyword="READconfig", user="LAB\\Alex",
+                                                                 host="PEER.LAB", end_ts=200)],
+                             ["peer-command"])
+            self.assertEqual([r.log_id for r in engine.search_logs(ip="10.0.0.2")], ["origin", "peer-login"])
+            self.assertEqual([r.log_id for r in engine.trace_lateral(anchor)],
+                             ["external", "peer-login", "peer-command", "peer-task"])
+            self.assertEqual([r.log_id for r in engine.trace_lateral(anchor, limit=2)],
+                             ["external", "peer-login"])
+            self.assertEqual([r.log_id for r in engine.trace_lateral(same_host)],
+                             ["peer-login", "peer-command"])
+            self.assertEqual(engine.trace_lateral(replace(same_host, user="NT AUTHORITY\\SYSTEM")), [])
+            self.assertEqual(
+                [r.log_id for r in engine.trace_lateral(replace(same_host, user="", target=r"\\peer.lab\reports"))],
+                ["peer-login", "peer-command", "peer-task"],
+            )
+
+    def test_failed_verifier_suppresses_high_evidence_when_strong_signals_exist(self):
+        anchor = row("anchor", "ecar", ts=100, action="create", pid="10", image="/opt/target")
+        medium = row("medium", "ecar", ts=102, action="create", pid="11", ppid="10", image="/opt/child")
+        strong = [Alert(anchor, 10, ("TA0002",), ("confirmed",))]
+        for failure in ("timeout", "cost"):
+            with self.subTest(failure=failure), LogEngine(Path(".")) as engine:
+                engine._insert([ROW_VALUES(r) for r in (anchor, medium)])
+                budget = BudgetPool().allocate(1)
+                calls = []
+
+                def send(body, timeout):
+                    calls.append((body["model"], timeout))
+                    if len(calls) == 1:
+                        document = {"leads": [{"lead_id": "1", "anchor_ids": ["anchor"], "focus": "launch"}]}
+                    elif len(calls) == 2:
+                        self.assertFalse(budget.admits(budget.cap, protect=True))
+                        self.assertGreaterEqual(budget.model_deadline - budget.request_deadline, 30)
+                        document = {"nodes": [
+                            {"supporting_log_ids": [log_id], "tactic_ids": ["TA0002"], "confidence": confidence,
+                             "rationale": "Observed process creation"}
+                            for log_id, confidence in (("anchor", "high"), ("medium", "medium"))
+                        ]}
+                        if failure == "cost":
+                            budget.spent = budget.cap
+                    else:
+                        self.assertEqual(body["model"], "glm-5.3")
+                        self.assertGreater(timeout, 89)
+                        self.assertLessEqual(timeout, 90)
+                        raise TimeoutError("simulated network timeout")
+                    return {"choices": [{"message": {"content": json.dumps(document)}}]}
+
+                models = parse_models('["deepseek-v4.1-flash","glm-5.3"]')
+                gateway = Gateway("http://localhost", "test", models, send=send, sleep=lambda _: None)
+                if failure == "timeout":
+                    gateway.routes["strong"] = gateway.routes["strong"][:1]
+                agent = APTHunterAgent(engine, gateway, budget)
+                nodes = agent.run(strong, strong)
+                self.assertEqual(nodes, [])
+                prediction = build_prediction(engine, [*nodes, EvidenceNode(["anchor"], ["TA0002"], "high")],
+                                              {}, {"anchor", "medium"})
+                self.assertEqual(prediction["physical_id_set"], ["anchor"])
+                self.assertEqual(budget.stage_errors, {"verifier": 1})
+                self.assertEqual(budget.stages["verifier"].calls, 0 if failure == "cost" else 2)
+                self.assertEqual(budget.stages["verifier"].timeouts, 0 if failure == "cost" else 2)
+
+    def test_failed_verifier_without_strong_signals_uses_single_highest_scoring_lead(self):
+        anchors = [Alert(row("pr-low", "ecar", ts=100, action="create", pid="1"), 7, (), ()),
+                   Alert(row("pr-high", "ecar", ts=500, action="create", pid="2"), 11, (), ())]
+        engine = LogEngine(Path("."))
+        with engine:
+            engine._insert([ROW_VALUES(alert.row) for alert in anchors])
+            budget = BudgetPool().allocate(1)
+            gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
+            agent = APTHunterAgent(engine, gateway, budget)
+            from submission_agent.agent import Candidate, Lead
+            leads = [Lead(str(i), [alert], "focus") for i, alert in enumerate(anchors)]
+            def investigate(cluster, *_):
+                log = cluster[0].row
+                return [Candidate(EvidenceNode([log.log_id], ["TA0002"], "high"), "Direct evidence")], {log.log_id: log}
+            with patch.object(agent, "_triage", return_value=leads), \
+                    patch.object(agent, "investigate", side_effect=investigate), \
+                    patch.object(gateway, "complete", return_value=None):
+                self.assertEqual(agent.run(anchors, []), [EvidenceNode(["pr-high"], ["TA0002"], "high")])
+
+    def test_verdict_keep_calibrates_and_drops_and_add_rejects_unshown_ids(self):
+        packet = {"candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["pr-one", "pr-noise"]},
+                                     {"cid": "c2", "supporting_log_ids": ["pr-two"]}]}
+        shown = {"pr-one", "pr-noise", "pr-two", "pr-entry"}
+        verdict = {"keep": [{"cid": "c1", "tactic_ids": ["TA0007"], "drop_ids": ["pr-noise"]},
+                            {"cid": "c2", "tactic_ids": ["TA0005"], "drop_ids": ["pr-other"]},
+                            {"cid": "invented", "tactic_ids": ["TA0005"]}],
+                   "add": [{"supporting_log_ids": ["pr-entry"], "tactic_ids": ["TA0001"]},
+                           {"supporting_log_ids": ["pr-two", "pr-unseen"], "tactic_ids": ["TA0002"]}]}
+        self.assertEqual(read_verdict(render(verdict), packet, shown),
+                         [EvidenceNode(["pr-one"], ["TA0007"], "high"),
+                          EvidenceNode(["pr-entry"], ["TA0001"], "high")])
+        self.assertIsNone(read_verdict('{"keep":17}', packet, shown))
+
+    def test_compaction_retains_recent_results_and_citable_ids(self):
+        messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "initial"}]
+        for i in range(4):
+            messages += [{"role": "assistant", "content": "", "reasoning_content": "trace" * 850,
+                          "tool_calls": [{"id": str(i)}]},
+                         {"role": "tool", "tool_call_id": str(i),
+                          "content": render({"rare_sessions": [{"rows": [
+                              {"log_id": f"pr-{i}", "command": "data" * 1250}]}]})}]
+        self.assertGreater(message_bytes(messages), 24000)
+        bounds = compact_history(messages)
+        self.assertLessEqual(message_bytes(bounds), 24000)
+        self.assertEqual(bounds[1], messages[1])
+        self.assertEqual(bounds[-1], messages[-1])
+        self.assertEqual(json.loads(bounds[3]["content"]), {"compacted_ids": ["pr-0"]})
+        seen = {f"pr-{i}" for i in range(4)}
+        verdict = {"add": [{"supporting_log_ids": ["pr-0"], "tactic_ids": ["TA0002"]}]}
+        self.assertEqual(read_verdict(render(verdict), {"candidate_nodes": []}, seen),
+                         [EvidenceNode(["pr-0"], ["TA0002"], "high")])
+
+    def test_novel_executables_outrank_development_sessions(self):
+        anchor = row("anchor", "ecar", action="create", ts=5000, image="/opt/service", ppid="1")
+        identity = {"session_id": "short", "user": "user"}
+        interesting = [row("entry", "ecar", action="login", ts=4980, **identity)]
+        interesting += [row(f"new-{i}", "ecar", action="create", image=f"/opt/utility-{i}",
+                            command=f"/opt/utility-{i} --inspect", ts=4988+i, **identity) for i in range(9)]
+        interesting.append(row("routine-tail", "ecar", action="command", image="/usr/bin/vim",
+                               command="vim report", ts=5002, **identity))
+        development = [
+            row(f"dev-{i}-{j}", "ecar", action="create", image=f"/usr/bin/{binary}",
+                command=f"{binary} work-{i}-{j}", ts=5000 + i + j, session_id=f"dev-{i}", user="developer")
+            for i in range(22) for j, binary in enumerate(("cargo", "emacs", "vim", "npm"))
+        ]
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(log) for log in [anchor, *interesting, *development]])
+            session = engine.host_rare_sessions(anchor, max_sessions=1)[0]
+            self.assertEqual(session["session_key"], "session:short")
+            self.assertEqual(session["novel_image_count"], 9)
+            self.assertTrue(session["has_login"])
+            self.assertEqual([log.log_id for log in session["rows"]], ["entry", *(f"new-{i}" for i in range(9))])
+            self.assertEqual(session["row_meta"]["new-8"],
+                             {"image_sessions": 1, "image_total": 1, "cmd_freq": 1, "is_novel_image": True})
+
+    def test_systemd_session_open_has_independent_unique_mirror(self):
+        original = row("entry", "ecar", action="login", ts=1735732800, session_id="43", user="alice")
+        opened = row("opened", "syslog")
+        syslog(opened, "Jan  1 12:00:04 node systemd-logind[21]: New session 43 of user alice.",
+               original.ts)
+        self.assertEqual((opened.action, opened.session_id, opened.user, opened.pid),
+                         ("session_open", "43", "alice", "21"))
+        logged = replace(opened, log_id="logged", action="login")
+        unrelated = replace(opened, log_id="other-session", session_id="44")
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(log) for log in (original, opened, logged, unrelated)])
+            self.assertEqual({log.log_id for log in expand(engine, original)}, {"opened", "logged"})
+            engine._insert([ROW_VALUES(replace(opened, log_id="ambiguous"))])
+            self.assertEqual([log.log_id for log in expand(engine, original)], ["logged"])
+
+    def test_standard_cron_dispatch_is_distinguished_from_persistence_modification(self):
+        dispatch = row("timer", "syslog", action="scheduled_command", command="run-parts --report /etc/cron.daily")
+        self.assertNotIn("TA0003", evaluate(dispatch, 1, 1).tactics)
+        for command in ("chmod +x /etc/cron.d/job", "run-parts /etc/cron.daily > /etc/cron.d/job",
+                        "run-parts /etc/cron.daily; systemctl enable sample.service"):
+            self.assertIn("TA0003", evaluate(replace(dispatch, command=command), 1, 1).tactics)
+
+class ProvenanceTests(TestCase):
+    def test_process_write_exec_and_pid_reuse(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events = [
+            replace(row('pr-p', 'ecar', ts=1, action='create', pid='1'), image='/bin/parent'),
+            replace(row('pr-w', 'ecar', ts=2, action='file_write', pid='1'), image='/bin/parent', target='/opt/new'),
+            replace(row('pr-c', 'ecar', ts=3, action='create', pid='2'), ppid='1', parent='/bin/parent', image='/opt/new'),
+            replace(row('pr-t', 'ecar', ts=4, action='terminate', pid='1'), image='/bin/parent'),
+            replace(row('pr-r', 'ecar', ts=5, action='create', pid='3'), ppid='1', parent='/bin/parent', image='/bin/other'),
+        ]
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(e) for e in events])
+            graph = ProvenanceGraph(engine, [])
+            edges = {edge for links in graph.edges.values() for edge in links}
+            self.assertIn(('pr-p', 'pr-c', 'process'), edges)
+            self.assertIn(('pr-w', 'pr-c', 'write_exec'), edges)
+            self.assertIn(('pr-p', 'pr-t', 'termination'), edges)
+            self.assertNotIn(('pr-p', 'pr-r', 'process'), edges)
+            self.assertTrue(graph.storylines())
+
+    def test_legacy_ablation_does_not_query_engine(self):
+        with patch.dict(os.environ, {'DISABLE_LEGACY_SIGNALS': '1'}):
+            self.assertEqual(strong_signals(None, [], lambda: None), [])
+
+    def test_explicit_sudo_target_and_command(self):
+        event = row('pr-s', 'syslog')
+        syslog(event, 'May 30 12:00:00 host sudo[3]: alice : TTY=pts/0 ; USER=root ; COMMAND=/bin/id -u', 1717070400)
+        self.assertEqual(event.user, 'alice')
+        self.assertEqual(event.command, '/bin/id -u')
+        self.assertIn('target_user=root', event.detail)
+
+    def test_cross_host_flow_login_and_session(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events = [
+            replace(row('pr-map', 'ecar', ts=1, action='flow'), canonical_host='b', src_ip='10.0.0.2', dst_ip='10.0.0.3'),
+            replace(row('pr-flow', 'ecar', ts=2, action='flow'), canonical_host='a', src_ip='10.0.0.1', dst_ip='10.0.0.2'),
+            replace(row('pr-login', 'security', ts=3, action='login'), canonical_host='b', src_ip='10.0.0.1', logon_id='55', user='alice'),
+            replace(row('pr-exec', 'security', ts=4, action='create'), canonical_host='b', logon_id='55', user='alice', image='/opt/program'),
+        ]
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(e) for e in events])
+            graph = ProvenanceGraph(engine, [])
+            edges = {edge for links in graph.edges.values() for edge in links}
+            self.assertIn(('pr-flow', 'pr-login', 'lateral'), edges)
+            self.assertIn(('pr-login', 'pr-exec', 'session'), edges)
+            ids, _ = graph.expand(['pr-flow'], hops=2)
+            self.assertIn('pr-exec', ids)
+
+    def test_high_storyline_triggers_independent_audit(self):
+        from submission_agent.agent import Lead
+        from submission_agent.provenance import ProvenanceGraph, StorylineSubgraph
+        anchor = replace(row('pr-audit', 'ecar', ts=1, action='create'), image='/opt/program')
+        alert = Alert(anchor, 8, ('TA0002',), ('test',))
+        gateway = Gateway('https://example.test', 'test', parse_models('["glm-5.3","hy4"]'))
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(anchor)])
+            graph = ProvenanceGraph(engine, [alert])
+            story = StorylineSubgraph([anchor.log_id], [], 15, ('TA0002',))
+            agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph, storylines=[story])
+            calls = []
+            def complete(*args, **kwargs):
+                calls.append(kwargs)
+                content = {'keep': [], 'add': []} if kwargs['stage'] == 'verifier' else {
+                    'keep': [], 'add': [{'supporting_log_ids': ['pr-audit'], 'tactic_ids': ['TA0002']}]}
+                return 0, {'content': json.dumps(content)}
+            with patch.object(agent, '_triage', return_value=[Lead('one', [alert], 'review')]), \
+                 patch.object(agent, 'investigate', return_value=([], {})), \
+                 patch.object(agent, '_verification_packet', return_value=({'candidate_nodes': [], 'records': {}, 'storylines': [graph.describe(story)]}, {'pr-audit': anchor})), \
+                 patch.object(gateway, 'complete', side_effect=complete):
+                result = agent.run([alert], [])
+            self.assertEqual(result[0].supporting_log_ids, ['pr-audit'])
+            self.assertEqual([item['stage'] for item in calls], ['verifier', 'audit'])
+            self.assertEqual(calls[1]['model_hint'], 1)
+
+    def test_extended_event_parsing(self):
+        from submission_agent.records import windows, ecar, zeek
+        for event_id, action in {'2':'timestomp','15':'file_stream','17':'pipe','18':'pipe','23':'file_delete'}.items():
+            event = row('pr-x', 'sysmon')
+            windows(event, {'System.EventID': event_id, 'PipeName': r'\pipe\sample'})
+            self.assertEqual(event.action, action)
+        for event_id, action in {'4648':'explicit_login','4662':'ad_access','4720':'account_change','4769':'kerberos'}.items():
+            event = row('pr-x', 'security')
+            windows(event, {'System.EventID': event_id, 'TicketEncryptionType':'0x17'})
+            self.assertEqual(event.action, action)
+            self.assertIn('TicketEncryptionType=0x17', event.detail)
+        for obj, action, expected in [('REGISTRY','ADD','registry'),('THREAD','REMOTE_CREATE','inject'),
+                                      ('TASK','CREATE','task'),('SERVICE','CHANGE','service')]:
+            event = row('pr-x', 'ecar')
+            ecar(event, {'object':obj, 'action':action})
+            self.assertEqual(event.action, expected)
+        event = row('pr-z', 'zeek_conn')
+        zeek(event, {'orig_bytes':1234567,'resp_bytes':1,'status_code':200})
+        self.assertIn('orig_bytes=1234567', event.detail)
+        self.assertIn('status_code=200', event.detail)
+
+class GateOneRegressionTests(TestCase):
+    def test_key_value_login_and_certificate(self):
+        for detail in ('3', '10', 'LogonType=3 AuthenticationPackage=abc', 'LogonType=10'):
+            event = replace(row('pr-test', 'security', action='login'), src_ip='192.0.2.3', detail=detail)
+            self.assertIn('TA0008', evaluate(event, 1, 1).tactics)
+        cert = replace(row('pr-cert','zeek_x509', action='x509'), target='CN=8.8.8.8',
+                       detail='CN=8.8.8.8 orig_bytes=0', raw_msg='{}')
+        self.assertGreaterEqual(evaluate(cert,1,1).score,8)
+        self.assertIn('TA0011',evaluate(cert,1,1).tactics)
+
+    def test_gateway_verifier_reserve_is_bounded(self):
+        gateway=Gateway('https://example.test','test',parse_models('glm-5.3'))
+        budget=BudgetPool(cap=1).allocate(1)
+        gateway.reserve_verifier(budget)
+        self.assertAlmostEqual(budget.verifier_reserve, min(budget.cap*.35, (10000*8+4096*28)/1000000))
+
+    def test_script_written_then_interpreter_executes(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events=[replace(row('pr-w','ecar',ts=1,action='file_write',pid='3'), target='/tmp/example.sh',image='/bin/echo'),
+                replace(row('pr-e','ecar',ts=2,action='create',pid='4'), image='/bin/bash',command='/bin/bash /tmp/example.sh')]
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(event) for event in events])
+            graph=ProvenanceGraph(engine,[])
+            self.assertIn(('pr-w','pr-e','write_exec'),graph._edge_set)
+
+    def test_frequent_login_does_not_create_lateral_edges(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events=[replace(row('pr-map','ecar',ts=1,action='flow'),canonical_host='b',src_ip='192.0.2.2',dst_ip='192.0.2.3'),
+                replace(row('pr-flow','ecar',ts=2,action='flow'),canonical_host='a',src_ip='192.0.2.1',dst_ip='192.0.2.2')]
+        events.extend(replace(row('pr-l'+str(i),'security',ts=3+i,action='login'),canonical_host='b',src_ip='192.0.2.1',user='operator') for i in range(6))
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(event) for event in events])
+            graph=ProvenanceGraph(engine,[])
+            self.assertFalse(any(e[2]=='lateral' for e in graph._edge_set))
+
+    def test_scan_state_with_zeek_detail_fields(self):
+        from submission_agent.detection import aggregate_network_signals
+        events=[replace(row('pr-scan-'+str(i),'zeek_conn',ts=1,action='conn'),src_ip='192.0.2.1',dst_ip='192.0.2.2',dst_port=str(1000+i),detail='S0 orig_bytes=0 resp_bytes=0') for i in range(12)]
+        with LogEngine(Path('.')) as engine:
+            engine._insert([ROW_VALUES(event) for event in events])
+            self.assertTrue(any('burst of rejected' in a.reasons[0] for a in aggregate_network_signals(engine,lambda:None)))
+
+    def test_gateway_limits_in_flight_requests(self):
+        import threading, time
+        active=[0,0]; lock=threading.Lock()
+        def send(body, timeout):
+            with lock:
+                active[0]+=1; active[1]=max(active)
+            time.sleep(.03)
+            with lock: active[0]-=1
+            return {'choices':[{'message':{'content':'{}'}}], 'usage':{'prompt_tokens':1,'completion_tokens':1}}
+        with patch.dict(os.environ,{'AGENT_MAX_INFLIGHT':'2'}):
+            gateway=Gateway('https://example.test','test',parse_models('hy4-flash'),send=send)
+            pool=BudgetPool(cap=20)
+            with ThreadPoolExecutor(max_workers=6) as workers:
+                results=list(workers.map(lambda _: gateway.complete([],[],pool.allocate(1)),range(6)))
+        self.assertTrue(all(results)); self.assertLessEqual(active[1],2)
+
+    def test_rarity_uses_normalized_creation_and_live_source_local_pid(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events = [row('a','ecar',ts=1,action='create',pid='3',image='"C:/Bin/App"',session_id='1'),
+                  row('b','security',ts=1,action='create',pid='3',image=r'c:\BIN\APP',session_id='2'),
+                  row('c','ecar',ts=2,action='module',pid='3',image=r'C:\Bin\App'),
+                  row('d','ecar',ts=3,action='terminate',pid='3',image='c:/bin/app'),
+                  row('e','ecar',ts=4,action='module',pid='3',image='c:/bin/app'),
+                  row('f','syslog',ts=2,action='login',pid='3',image='app')]
+        with LogEngine(Path('.')) as engine:
+            engine._insert(list(map(ROW_VALUES,events)))
+            graph=ProvenanceGraph(engine,[])
+            self.assertEqual(graph.rarity['c'],(.5,2,1,2))
+            self.assertEqual([graph.rarity[i][0] for i in ('e','f')],[0,0])
+
+    def test_mirror_display_and_selected_anchor_expansion(self):
+        from submission_agent.provenance import ProvenanceGraph,StorylineSubgraph
+        events=[row(i,src,ts=1,action='create',pid='3',image='/opt/tool')
+                for i,src in [('a','ecar'),('b','sysmon'),('c','security')]]
+        with LogEngine(Path('.')) as engine:
+            engine._insert(list(map(ROW_VALUES,events)))
+            graph=ProvenanceGraph(engine,[])
+            story=StorylineSubgraph(['a','b','c'],[],1,())
+            nodes=graph.describe(story)['nodes']
+            self.assertEqual(len(nodes),1)
+            self.assertEqual({nodes[0]['log_id'],*nodes[0]['mirror_ids']},{'a','b','c'})
+            gateway=Gateway('http://localhost','test',parse_models('hy4'))
+            agent=APTHunterAgent(engine,gateway,BudgetPool().allocate(1),graph=graph,storylines=[story])
+            reply={'leads':[{'lead_id':'one','anchor_ids':[nodes[0]['log_id']],'focus':'Inspect creation'}]}
+            with patch.object(gateway,'complete',return_value=(0,{'content':render(reply)})):
+                leads=agent._triage([],[],set())
+            self.assertEqual({a.row.log_id for a in leads[0].anchors},{'a','b','c'})
+
+    def test_category_reservation_under_utf8_pressure(self):
+        from types import SimpleNamespace
+        stories=[SimpleNamespace(category=c) for c in ['overall','overall','network','novel_session']]
+        def describe(s):
+            return {'category':s.category,'edges':[], 'nodes':[{'log_id':str(i),'target':'\u754c'*400} for i in range(12)]}
+        agent=APTHunterAgent(None,None,None,graph=SimpleNamespace(describe=describe),storylines=stories)
+        views=agent._story_views(16000)
+        self.assertEqual({v['category'] for v in views if v['nodes']},{'overall','network','novel_session'})
+        self.assertLessEqual(len(render(views).encode()),16000)
+
+    def test_disconnected_process_chains_merge_only_in_same_session_and_host(self):
+        from submission_agent.provenance import ProvenanceGraph
+        events=[]
+        for n,(host,session) in enumerate([('p','1'),('p','1'),('q','1'),('p','2')]):
+            for kind,offset in [('create',0),('module',1)]:
+                events.append(replace(row(f'{n}-{kind}','ecar',ts=n*10+offset,action=kind,
+                                          session_id=session,pid=str(n+1),image=f'/opt/{n}'),canonical_host=host))
+        with LogEngine(Path('.')) as engine:
+            engine._insert(list(map(ROW_VALUES,events)))
+            groups=[set(s.ids) for s in ProvenanceGraph(engine,[]).storylines()]
+            self.assertIn({'0-create','0-module','1-create','1-module'},groups)
+            self.assertIn({'2-create','2-module'},groups)
+            self.assertIn({'3-create','3-module'},groups)
+
+    def test_command_file_ref_connects_quoted_paths_and_subsequent_load(self):
+        from submission_agent.provenance import ProvenanceGraph
+        dest='C:/work dir/result.dll'
+        events=[row('cmd','security',ts=1,action='create',pid='1',image='cmd.exe',
+                    command='cmd /c copy "C:/data/src.dll" "C:/work dir/result.dll"'),
+                row('write','sysmon',ts=2,action='file_write',pid='1',target=dest),
+                row('load','sysmon',ts=3,action='module',pid='2',target=dest)]
+        with LogEngine(Path('.')) as engine:
+            engine._insert(list(map(ROW_VALUES,events)))
+            edges=ProvenanceGraph(engine,[])._edge_set
+            self.assertIn(('cmd','write','command_file_ref'),edges)
+            self.assertIn(('write','load','cross_pid_write_load'),edges)
+
+    def test_verifier_parse_failure_retries_compact_body_on_alternate_route(self):
+        from submission_agent.agent import Lead
+        evidence=row('anchor','ecar',ts=10,action='create',pid='1',image='/opt/app')
+        alert=Alert(evidence,5,(),())
+        gateway=Gateway('http://localhost','test',parse_models('["glm-5.3","hy4"]'))
+        agent=APTHunterAgent(None,gateway,BudgetPool().allocate(1))
+        packet={'records':{},'candidate_nodes':[],'confirmed_anchors':[],
+                'rare_sessions':[{'rows':['anchor'],'detail':'long context '*100} for _ in range(4)]}
+        calls=[]
+        def complete(messages,*args,**kwargs):
+            calls.append((len(messages[1]['content'].encode()),kwargs['model_hint']))
+            return 0,{'content':'bad' if len(calls)==1 else '{"add":[]}'}
+        with patch.object(agent,'_triage',return_value=[Lead('test',[alert],'inspect')]), \
+             patch.object(agent,'investigate',return_value=([],{})), \
+             patch.object(agent,'_verification_packet',return_value=(packet,{'anchor':evidence})), \
+             patch.object(gateway,'complete',side_effect=complete):
+            self.assertEqual(agent.run([alert],[]),[])
+        self.assertTrue(agent.verifier_succeeded)
+        self.assertEqual([hint for _,hint in calls],[None,1])
+        self.assertLessEqual(calls[1][0],.6*calls[0][0])
+
+    def test_synthetic_prototypes_use_loopback_and_preserve_id_boundaries(self):
+        from submission_agent.provenance import ProvenanceGraph
+        cases = {
+            'web': [
+                replace(row('pr-http','web',ts=0,action='http'),src_ip='192.0.2.9',target='/upload.php',detail='POST 200'),
+                replace(row('pr-web','ecar',ts=1,action='create',pid='1'),image='/usr/sbin/nginx'),
+                replace(row('pr-write','ecar',ts=2,action='file_write',pid='1'),image='/usr/sbin/nginx',target='/tmp/app.sh'),
+                replace(row('pr-shell','ecar',ts=3,action='create',pid='2'),ppid='1',parent='/usr/sbin/nginx',image='/bin/bash',command='/bin/bash /tmp/app.sh'),
+                replace(row('pr-persist','ecar',ts=4,action='file_write',pid='2'),image='/bin/bash',target='/home/operator/.ssh/authorized_keys'),
+                replace(row('pr-flow','ecar',ts=5,action='flow',pid='2'),image='/bin/bash',src_ip='192.0.2.1',dst_ip='8.8.8.8',dst_port='443'),
+            ],
+            'remote': [
+                replace(row('pr-document','ecar',ts=1,action='create',pid='1'),image='C:/Program Files/office.exe'),
+                replace(row('pr-script','ecar',ts=2,action='create',pid='2'),ppid='1',parent='C:/Program Files/office.exe',image='C:/Windows/System32/powershell.exe',command='powershell -enc AAAA'),
+                replace(row('pr-credential','ecar',ts=3,action='access_process',pid='2'),image='C:/Windows/System32/powershell.exe',target='C:/Windows/System32/lsass.exe',detail='0x30'),
+                replace(row('pr-link','ecar',ts=4,action='flow',pid='2'),image='C:/Windows/System32/powershell.exe',src_ip='192.0.2.1',dst_ip='192.0.2.2',dst_port='445'),
+                replace(row('pr-peer-flow','ecar',ts=3,action='flow'),canonical_host='peer',src_ip='192.0.2.2',dst_ip='192.0.2.3'),
+                replace(row('pr-login','security',ts=5,action='explicit_login'),canonical_host='peer',src_ip='192.0.2.1',user='operator'),
+                replace(row('pr-share','security',ts=6,action='share'),canonical_host='peer',src_ip='192.0.2.1',target='ADMIN$'),
+                replace(row('pr-pipe','sysmon',ts=7,action='pipe'),canonical_host='peer',src_ip='192.0.2.1',target='pipe'),
+                replace(row('pr-service','ecar',ts=8,action='service'),canonical_host='peer',src_ip='192.0.2.1',target='service'),
+                replace(row('pr-egress','zeek_conn',ts=9,action='conn'),canonical_host='peer',src_ip='192.0.2.2',dst_ip='8.8.8.8',detail='SF orig_bytes=5000000 resp_bytes=100'),
+            ],
+            'benign': [replace(row('pr-routine','ecar',ts=1,action='create',pid='1'),image='/usr/bin/date')],
+        }
+        cases['benign'].extend(replace(row(f'pr-normal-{i}','security',ts=2+i,action='login'),
+                                       canonical_host='peer',src_ip='192.0.2.1',user='operator',detail='LogonType=3')
+                               for i in range(60))
+        for name, events in cases.items():
+            with self.subTest(name=name), LogEngine(Path('.')) as engine:
+                engine._insert([ROW_VALUES(event) for event in events])
+                alerts=[evaluate(event,1,1) for event in events if evaluate(event,1,1).score>=4]
+                graph=ProvenanceGraph(engine,alerts)
+                stories=graph.storylines()
+                if name != 'benign':
+                    self.assertTrue(stories)
+                expected = {'web':{'pr-write':'TA0002','pr-shell':'TA0002','pr-persist':'TA0003'},
+                            'remote':{'pr-script':'TA0002','pr-credential':'TA0006','pr-login':'TA0008'},
+                            'benign':{}}[name]
+                class Stub(BaseHTTPRequestHandler):
+                    def log_message(self, *_): pass
+                    def do_POST(self):
+                        payload=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                        prompt=payload['messages'][0]['content']
+                        packet=json.loads(payload['messages'][1]['content'])
+                        if 'You are Triage' in prompt:
+                            shown = {n['log_id'] for v in packet.get('candidate_storylines',[]) for n in v['nodes']}
+                            shown.update(n['log_id'] for c in packet['candidate_clusters'] for n in c)
+                            selected = sorted(shown & expected.keys())
+                            answer={'leads':[{'lead_id':'one','anchor_ids':selected,'focus':'Investigate linked events'}] if selected else []}
+                        elif 'You are Explorer' in prompt:
+                            shown=[item['event']['log_id'] for item in packet['anchors']]
+                            answer={'nodes':[{'supporting_log_ids':[i],'tactic_ids':[expected[i]],'confidence':'high','rationale':'Observed test evidence'} for i in shown if i in expected]}
+                        else:
+                            answer={'keep':[{'cid':n['cid'],'tactic_ids':n['tactic_ids']} for n in packet['candidate_nodes']], 'add':[]}
+                        body=json.dumps({'choices':[{'message':{'content':json.dumps(answer)}}], 'usage':{'prompt_tokens':30,'completion_tokens':10}}).encode()
+                        self.send_response(200); self.end_headers(); self.wfile.write(body)
+                with ThreadingHTTPServer(('127.0.0.1',0),Stub) as server:
+                    thread=Thread(target=server.serve_forever,daemon=True); thread.start()
+                    try:
+                        gateway=Gateway(f'http://127.0.0.1:{server.server_port}/v1','test',parse_models('hy4-flash'))
+                        agent=APTHunterAgent(engine,gateway,BudgetPool(cap=3).allocate(1),graph=graph,storylines=stories)
+                        nodes=agent.run(alerts,[])
+                    finally:
+                        server.shutdown(); thread.join()
+                self.assertEqual({(i,t) for n in nodes for i in n.supporting_log_ids for t in n.tactic_ids},
+                                 set(expected.items()))
+                if name=='benign':
+                    self.assertEqual(nodes,[])

@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import ipaddress
+import json
 import math
 import re
 from urllib.parse import unquote
@@ -19,11 +20,10 @@ EXECUTION = re.compile(r"encodedcommand|frombase64string|downloadstring|invoke-e
                        r"(?:/dev/tcp/|\b(?:nc|ncat)\s.*\s-e\s)", re.I)
 DOWNLOAD = re.compile(r"invoke-webrequest|downloadfile|start-bitstransfer|"
                       r"\b(?:curl|wget|certutil|bitsadmin)(?:\.exe)?\b.*https?://", re.I)
-CREDENTIAL = re.compile(r"mimikatz|sekurlsa|lsadump|lsass(?:\.exe)?[\s,].*(?:dump|\.dmp)|"
-                        r"\b(?:ntdsutil|secretsdump|dcsync)\b|"
+CREDENTIAL = re.compile(r"lsass(?:\.exe)?[\s,].*(?:dump|\.dmp)|"
+                        r"\b(?:ntdsutil|dcsync)\b|"
                         r"\breg(?:\.exe)?\s+save\s+\S*(?:sam|security|system)\b|"
-                        r"(?:/etc/shadow|\\ntds\.dit\b|/\.ssh/id_(?:rsa|ed25519)\b)|"
-                        r"export-adfscertificate|get-adfs(?:properties|certificate)", re.I)
+                        r"(?:/etc/shadow|\\ntds\.dit\b|/\.ssh/id_(?:rsa|ed25519)\b)", re.I)
 PERSISTENCE = re.compile(r"/\.ssh/authorized_keys|/etc/(?:cron\b|cron\.|systemd/system/|"
                          r"sudoers|passwd)|/var/spool/cron/|/currentversion/run(?:once)?(?:/|\b)|"
                          r"\bschtasks(?:\.exe)?\s+.*?/create|\b(?:sc|sc\.exe)\s+.*?\bcreate\b|"
@@ -31,10 +31,8 @@ PERSISTENCE = re.compile(r"/\.ssh/authorized_keys|/etc/(?:cron\b|cron\.|systemd/
 EVASION = re.compile(r"\bwevtutil(?:\.exe)?\s+cl\b|"
                      r"set-mppreference\b.*disable|clear-eventlog|"
                      r"\bhistory\s+-c\b|\b(?:rm|truncate|shred)\b.*(?:/var/log/|[._]bash_history)", re.I)
-LATERAL = re.compile(r"\b(?:psexec(?:64)?|paexec)(?:\.exe)?\b|"
-                     r"\b(?:winrs|wmic)(?:\.exe)?\b.*(?:/node:|\s-r:)|"
-                     r"\binvoke-command\b.*-computername|"
-                     r"\b(?:xfreerdp|evil-winrm)\b", re.I)
+LATERAL = re.compile(r"\b(?:winrs|wmic)(?:\.exe)?\b.*(?:/node:|\s-r:)|"
+                     r"\binvoke-command\b.*-computername", re.I)
 DISCOVERY = re.compile(r"(?:^|[\\/\s])(?:whoami|ipconfig|systeminfo|tasklist|nltest)(?:\.exe)?\b|"
                        r"\bnet(?:\.exe)?\s+(?:user|group|view|localgroup)\b|"
                        r"\b(?:id|uname|hostname)\b(?:\s+-[a-z]+)?\s*$", re.I)
@@ -64,7 +62,7 @@ class Alert:
 
 
 def path(value):
-    return value.replace("\\", "/").casefold().strip('"')
+    return value.strip().strip("\"'").replace("\\", "/").casefold()
 
 
 def basename(value):
@@ -124,14 +122,15 @@ def evaluate(row, count, target_count):
         if row.action == "create" and UNUSUAL_PATH.search(image):
             add(5, "TA0002", "process from writable path")
         if RISKY_PARENT.search(basename(parent)) and INTERPRETER.fullmatch(basename(image)):
-            add(5, "TA0002", "document or web worker launched interpreter")
+            add(5, "TA0001", "document or web worker launched interpreter")
+            add(1, "TA0002", "interpreter execution")
         if row.action in {"service", "task"}:
             add(4, "TA0003", "new service or scheduled task")
         if score >= 3 and count <= 3:
             add(1, None, "rare host-local process or command")
         if count > 12:
             score -= min(4, int(math.log2(count)) - 2)
-    elif row.action in {"registry", "file_write", "module", "wmi", "inject", "clear_log", "access_process"}:
+    elif row.action in {"registry", "file_write", "module", "wmi", "inject", "clear_log", "access_process", "timestomp", "driver_load", "ad_access", "kerberos", "account_change", "file_delete"}:
         if row.action in {"registry", "file_write"} and PERSISTENCE.search(target):
             add(6, "TA0003", "startup target modification")
         if row.action == "module" and UNUSUAL_PATH.search(target) and count <= 4:
@@ -144,9 +143,20 @@ def evaluate(row, count, target_count):
             add(5, "TA0005", "process injection or tampering event")
         if row.action == "clear_log":
             add(10, "TA0005", "audit log cleared")
+        if row.action == "timestomp":
+            add(5, "TA0005", "file creation timestamp changed")
+        if row.action == "driver_load" and UNUSUAL_PATH.search(target):
+            add(4, "TA0004", "driver loaded from writable path")
+        if row.action == "kerberos" and row.event_id == "4769" and re.search(r"TicketEncryptionType=(?:0x17|23)\b", row.detail, re.I):
+            add(5, "TA0006", "service ticket requested with RC4 encryption")
+        if row.action == "ad_access" and re.search(r"replicat|1131f6a[ad]|89e95b76", row.detail, re.I):
+            add(6, "TA0006", "directory replication access")
+        if row.action == "account_change" and row.event_id in {"4720", "4728", "4732", "4756"}:
+            add(4, "TA0003", "account or group membership changed")
         if row.action == "access_process" and basename(target) == "lsass.exe":
             try:
-                rights = int(row.detail, 0)
+                match = re.search(r"(?:GrantedAccess=)?(0x[0-9a-f]+|\d+)", row.detail, re.I)
+                rights = int(match.group(1), 0) if match else 0
             except ValueError:
                 rights = 0
             if rights & 0x10 and rights & 0x20:
@@ -169,13 +179,28 @@ def evaluate(row, count, target_count):
         if row.action in {"flow", "conn", "ssl"} and row.dst_port and target_count <= 4:
             if external(row.dst_ip) and row.dst_port not in {"80", "443", "53", "123", "25", "587"}:
                 add(5, "TA0011", "rare external destination and unusual service port")
-        if row.action == "x509" and target == path(row.detail) and target and target_count <= 3:
-            add(4, "TA0011", "rare self-issued certificate")
+        if row.action in {"flow", "conn"} and external(row.dst_ip):
+            outgoing = re.search(r"\borig_bytes=(\d+)", row.detail)
+            incoming = re.search(r"\bresp_bytes=(\d+)", row.detail)
+            if outgoing and int(outgoing[1]) >= 1_000_000 and int(outgoing[1]) > 4 * max(1, int(incoming[1]) if incoming else 0):
+                add(5, "TA0010", "large asymmetric outbound transfer")
+        if row.action == "x509" and target:
+            try:
+                issuer = json.loads(row.raw_msg or '{}').get('certificate.issuer', '')
+            except (ValueError, TypeError):
+                issuer = ''
+            issuer = issuer or re.split(r'\s+(?:orig_bytes|resp_bytes|status_code|user_agent|resp_mime_types|answers|rcode_name)=', row.detail, maxsplit=1)[0]
+            if target == path(str(issuer)):
+                cn = re.search(r'(?:^|,)\s*cn\s*=\s*([^,]+)', target, re.I)
+                if cn and external(cn[1].strip()):
+                    add(8, "TA0011", "self-issued certificate with public IP common name")
+                elif target_count <= 3:
+                    add(4, "TA0011", "rare self-issued certificate")
         if row.action == "files" and target_count <= 3 and re.search(r"\.(?:zip|7z|rar|tar|exe|dll)$", target):
             add(4, None, "rare archive or executable transmitted")
         if row.action == "share" and target_count <= 3 and row.src_ip and re.search(r"(?:admin|c|ipc)\$(?:/|$)", target):
             add(4, "TA0008", "rare administrative share access")
-        if row.action == "login" and row.src_ip and target_count <= 3 and row.detail in {"3", "10"}:
+        if row.action == "login" and row.src_ip and target_count <= 3 and re.search(r"(?:^|\bLogonType=)(?:3|10)(?:\b|$)", row.detail):
             add(4, "TA0008", "rare remote logon source")
     return Alert(row, score, tuple(tactics), tuple(reasons))
 
@@ -185,7 +210,7 @@ def detect(engine, deadline_check):
     behaviors = (
         "'create','command','scheduled_command','privileged_command','service','task','registry',"
         "'file_write','module','wmi','inject','clear_log','access_process','http','dns','flow','conn',"
-        "'ssl','x509','files','share','login'"
+        "'ssl','x509','files','share','login','timestomp','driver_load','ad_access','kerberos','account_change','file_delete'"
     )
     candidates = defaultdict(list)
     with engine.query(f"""
@@ -216,7 +241,13 @@ def detect(engine, deadline_check):
             if repeated[fingerprint] <= 4:
                 alerts.append(alert)
     alerts.extend(aggregate_network_signals(engine, deadline_check))
-    return sorted(alerts, key=lambda alert: (-alert.score, alert.row.ts or 0, alert.row.log_id))[:CANDIDATE_LIMIT]
+    ordered = sorted(alerts, key=lambda alert: (-alert.score, alert.row.ts or 0, alert.row.log_id))
+    buckets = defaultdict(list)
+    for alert in ordered:
+        buckets[(alert.row.canonical_host, alert.row.action)].append(alert)
+    # Reserve a first pass for each observed behavior before filling by score.
+    reserved = {a.row.log_id for bucket in buckets.values() for a in bucket[:4]}
+    return sorted(ordered, key=lambda a: a.row.log_id not in reserved)[:CANDIDATE_LIMIT]
 
 
 def aggregate_network_signals(engine, deadline_check):
@@ -224,7 +255,7 @@ def aggregate_network_signals(engine, deadline_check):
     deadline_check()
     result = engine.fetch_all("""
         SELECT min(log_id) AS log_id FROM logs
-        WHERE source_type = 'zeek_conn' AND detail IN ('S0','REJ','RSTOS0')
+        WHERE source_type = 'zeek_conn' AND split_part(detail, ' ', 1) IN ('S0','REJ','RSTOS0')
           AND src_ip <> '' AND dst_ip <> '' AND ts IS NOT NULL
         GROUP BY src_ip, dst_ip, floor(ts / 60)
         HAVING count(DISTINCT dst_port) >= 12

@@ -14,6 +14,7 @@ from .detection import FALLBACK_SCORE, detect
 from .gateway import BudgetPool, Gateway, env_float
 from .log_engine import LogEngine
 from .prediction import EvidenceNode, build_prediction, empty_prediction, validate_prediction
+from .provenance import ProvenanceGraph
 from .records import grouped_index
 from .signals import PRECEDING_LOGIN, strong_signals
 
@@ -35,6 +36,8 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
         by_id = {alert.row.log_id: alert for alert in alerts}
         by_id.update((alert.row.log_id, alert) for alert in strong)
         alerts = sorted(by_id.values(), key=lambda alert: (-alert.score, alert.row.log_id))
+        graph = ProvenanceGraph(engine, alerts, budget.check)
+        storylines = graph.storylines()
         scores = {alert.row.log_id: alert.score for alert in alerts}
         strong_ids = {alert.row.log_id for alert in strong}
         prediction_options = {
@@ -44,25 +47,20 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
         fallback = [
             EvidenceNode([alert.row.log_id], list(alert.tactics), "high")
             for alert in alerts
-            if alert.row.log_id in strong_ids or (
-                alert.score >= FALLBACK_SCORE and any(
-                    reason in alert.reasons for reason in (
-                        "audit log cleared", "log removal or security settings change",
-                        "web request containing command or traversal indicators",
-                    )
-                )
-            )
+            if alert.row.log_id in strong_ids or (alert.score >= FALLBACK_SCORE and any(
+                reason in alert.reasons for reason in ('audit log cleared', 'log removal or security settings change',
+                    'web request containing command or traversal indicators')))
         ][:48]
         prediction_options["confirmed_tactics"] = {node.supporting_log_ids[0]: node.tactic_ids for node in fallback}
         prediction = build_prediction(engine, fallback, scores, index_ids, budget.check, **prediction_options)
         checkpoint(prediction)
         if gateway.models:
-            agent = APTHunterAgent(engine, gateway, budget)
+            agent = APTHunterAgent(engine, gateway, budget, graph=graph, storylines=storylines)
             try:
                 nodes = agent.run(alerts, strong)
-                if nodes and budget.remaining_time():
+                if agent.verifier_succeeded and budget.remaining_time():
                     updated = build_prediction(
-                        engine, [*nodes, *fallback], scores, index_ids, budget.check, **prediction_options,
+                        engine, nodes, scores, index_ids, budget.check, **prediction_options,
                     )
                     checkpoint(updated)
                     prediction = updated
@@ -112,7 +110,7 @@ def main():
     pool = BudgetPool(contest_budget(len(indexes)), env_float("AGENT_TIME_SECONDS", 3300, 3300))
     gateway = Gateway.from_env()
     try:
-        concurrency = max(1, min(4, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
+        concurrency = max(1, min(3, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
     except ValueError:
         concurrency = 2
     concurrency = min(concurrency, len(indexes))

@@ -20,18 +20,28 @@ SSH = re.compile(r"\bAccepted \S+ for (\S+) from (\S+)(?: port (\d+))?", re.I)
 PAM = re.compile(r"session opened for user ([^\s(]+)", re.I)
 CRON = re.compile(r"^\(([^)]+)\) CMD \((.*)\)$")
 XML_ACTIONS = {
-    "sysmon": {"1":"create", "3":"flow", "5":"terminate", "7":"module", "8":"inject",
+    "sysmon": {"1":"create", "2":"timestomp", "3":"flow", "5":"terminate", "6":"driver_load", "7":"module", "8":"inject",
                "10":"access_process", "11":"file_write", "12":"registry", "13":"registry",
-               "14":"registry", "19":"wmi", "20":"wmi", "21":"wmi", "22":"dns", "25":"inject"},
+               "14":"registry", "15":"file_stream", "17":"pipe", "18":"pipe", "19":"wmi",
+               "20":"wmi", "21":"wmi", "22":"dns", "23":"file_delete", "25":"inject", "26":"file_delete"},
     "security": {"4624":"login", "4625":"login_failed", "4688":"create","4689":"terminate",
                  "4697":"service", "4698":"task", "4702":"task", "5140":"share","5145":"share",
-                 "1102":"clear_log", "7045":"service"},
+                 "1102":"clear_log", "7045":"service", "4648":"explicit_login", "4662":"ad_access",
+                 "4672":"priv_login", "4720":"account_change", "4722":"account_change",
+                 "4724":"account_change", "4728":"account_change", "4732":"account_change",
+                 "4756":"account_change", "4699":"task", "4700":"task", "4701":"task",
+                 "4768":"kerberos", "4769":"kerberos", "4771":"kerberos",
+                 "4103":"script_block", "4104":"script_block"},
 }
 ECAR_ACTIONS = {
     ("PROCESS", "CREATE"):"create", ("PROCESS", "START"):"create",
     ("PROCESS", "TERMINATE"):"terminate", ("PROCESS", "END"):"terminate",
     ("MODULE", "LOAD"):"module", ("FILE", "CREATE"):"file_write", ("FILE", "WRITE"):"file_write",
     ("USER_SESSION", "LOGIN"):"login",
+    ("USER_SESSION", "LOGOUT"):"logout", ("USER_SESSION", "REMOTE"):"login",
+    ("FILE", "MODIFY"):"file_write", ("FILE", "RENAME"):"file_write", ("FILE", "DELETE"):"file_delete",
+    ("REGISTRY", "ADD"):"registry", ("REGISTRY", "EDIT"):"registry", ("REGISTRY", "REMOVE"):"registry",
+    ("THREAD", "REMOTE_CREATE"):"inject",
 }
 
 
@@ -243,8 +253,8 @@ def ecar(row, data):
     row.object_type = str(data.get("object", "")).upper()
     action = str(data.get("action", "")).upper()
     row.action = ECAR_ACTIONS.get((row.object_type, action), action.lower())
-    if row.object_type == "FLOW":
-        row.action = "flow"
+    if row.object_type in {"FLOW", "TASK", "SERVICE"}:
+        row.action = row.object_type.lower()
     row.object_id = norm(data.get("objectID"))
     row.actor_id = norm(data.get("actorID"))
     row.process_guid = norm(first(prop, "process_guid", "processGuid"))
@@ -283,15 +293,19 @@ def windows(row, data):
     row.user = str(first(data, "TargetUserName", "User", "SubjectUserName"))
     row.image = str(first(data, "Image", "NewProcessName", "ProcessName", "Application", "SourceImage"))
     row.parent = str(first(data, "ParentImage", "ParentProcessName"))
-    row.command = str(first(data, "CommandLine", "ProcessCommandLine", "ServiceFileName", "ImagePath", "TaskContent"))
+    row.command = str(first(data, "CommandLine", "ProcessCommandLine", "ScriptBlockText", "ServiceFileName", "ImagePath", "TaskContent"))
     row.target = str(first(data, "TargetFilename", "ImageLoaded", "TargetObject", "TargetImage",
-                           "RelativeTargetName", "ShareName", "QueryName", "Destination", "Consumer"))
+                           "PipeName", "RelativeTargetName", "ShareName", "QueryName", "Destination", "Consumer",
+                           "ServiceName", "MemberName", "TargetSid"))
     row.src_ip = address(first(data, "SourceIp", "SourceAddress", "IpAddress", "ClientAddress"))
     row.dst_ip = address(first(data, "DestinationIp", "DestAddress", "DestinationAddress"))
     row.src_port = number(first(data, "SourcePort", "IpPort", "ClientPort"))
     row.dst_port = number(first(data, "DestinationPort", "DestPort"))
     row.protocol = norm(first(data, "Protocol"))
-    row.detail = str(first(data, "GrantedAccess", "Details", "LogonType", "ServiceName", "TaskName"))
+    row.detail = " ".join(f"{key}={data[key]}" for key in (
+        "GrantedAccess", "Details", "LogonType", "ServiceName", "TaskName", "Hashes", "Hash",
+        "TicketEncryptionType", "MemberName", "TargetSid", "Properties", "LogonProcessName"
+    ) if data.get(key))
 
 
 def zeek(row, data):
@@ -314,6 +328,8 @@ def zeek(row, data):
     row.target = str(first(data, "uri", "query", "server_name", "filename",
                            "certificate.subject", "subject", "host"))
     row.detail = str(first(data, "method", "conn_state", "service", "source", "certificate.issuer"))
+    extras = ("orig_bytes", "resp_bytes", "status_code", "user_agent", "resp_mime_types", "answers", "rcode_name")
+    row.detail = " ".join([row.detail, *(f"{key}={data[key]}" for key in extras if data.get(key) is not None)]).strip()
 
 
 def syslog(row, text, year_hint):
@@ -348,6 +364,11 @@ def syslog(row, text, year_hint):
         row.action, row.user, row.src_ip, row.src_port = "login", *ssh.groups()
         row.src_ip = address(row.src_ip)
         row.src_port = number(row.src_port)
+    elif program.lower().startswith("sshd") and re.search(r"Failed password|Invalid user", message, re.I):
+        row.action = "login_failed"
+        failed = re.search(r"(?:for (?:invalid user )?|Invalid user )(\S+).*?from (\S+)", message, re.I)
+        if failed:
+            row.user, row.src_ip = failed[1], address(failed[2])
     elif pam:
         row.user = pam[1]
         row.action = "login" if program.lower() in {"sshd", "login"} else "session_open"
@@ -359,7 +380,14 @@ def syslog(row, text, year_hint):
     elif program.lower() == "sudo" and "COMMAND=" in message:
         row.action = "privileged_command"
         row.user = message.split(":", 1)[0].strip()
+        target_user = re.search(r"(?:^|;)\s*USER=([^;]+)", message)
+        if target_user:
+            row.detail += " target_user=" + target_user[1].strip()
         row.command = message.split("COMMAND=", 1)[1]
+    elif program.lower() in {"useradd", "usermod", "passwd"}:
+        row.action = "account_change"
+    elif program.lower() == "systemd" and re.search(r"\b(?:started|starting|created)\b", message, re.I):
+        row.action = "service"
 
 
 def normalize_protocol(value):
@@ -398,7 +426,7 @@ def parse(log_id, path, line, source, body, aliases, year_hint):
             zeek(row, data)
         compact_data = data if source.startswith("zeek_") else {
             key: data[key] for key in ("System.Provider", "System.Channel", "Hashes", "Signed", "SignatureStatus",
-                                        "LogonGuid", "TargetUserSid", "IntegrityLevel", "properties") if key in data
+                                        "LocalAddress", "LocalIp", "Initiated", "LogonGuid", "TargetUserSid", "IntegrityLevel", "properties") if key in data
         }
         rendered = json.dumps(compact_data, ensure_ascii=False, separators=(",", ":"))
         if len(rendered) > 2048:

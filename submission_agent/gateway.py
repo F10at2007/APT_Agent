@@ -36,12 +36,12 @@ STRONG_ROUTE = (
 )
 OUTPUT_TOKENS = 4096
 TRIAGE_OUTPUT_TOKENS = 4096
-VERIFIER_OUTPUT_TOKENS = 8192
+VERIFIER_OUTPUT_TOKENS = 4096
 ATTEMPTS_PER_MODEL = 2
 MAX_REQUEST_SECONDS = 60
 STRONG_REQUEST_SECONDS = 90
 VERIFIER_SECONDS = 90
-VERIFIER_PROMPT_TOKENS = 20000
+VERIFIER_PROMPT_TOKENS = 10000
 TRANSIENT = {408, 429}
 
 
@@ -126,6 +126,7 @@ class SceneBudget:
     stage_seconds: dict[str, float] = field(default_factory=dict)
     stage_errors: dict[str, int] = field(default_factory=dict)
     verifier_reserve: float = 0
+    verifier_seconds: float = VERIFIER_SECONDS
     _in_flight: float = field(default=0.0, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _local: threading.local = field(default_factory=threading.local, init=False, repr=False)
@@ -141,7 +142,7 @@ class SceneBudget:
     def remaining_time(self, model=False, protect=False):
         end = self.model_deadline if model else self.deadline
         if protect:
-            end = min(end, self.model_deadline - VERIFIER_SECONDS)
+            end = min(end, self.model_deadline - self.verifier_seconds)
         if model and self.request_deadline is not None:
             end = min(end, self.request_deadline)
         return max(0, end - self.pool.clock())
@@ -191,6 +192,10 @@ class SceneBudget:
 
 
 class Gateway:
+    _semaphore_lock = threading.Lock()
+    _semaphores = {}
+    _fast_semaphores = {}
+
     def __init__(self, base_url, key, models, *, send=None, sleep=time.sleep):
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         self.key = key
@@ -201,16 +206,25 @@ class Gateway:
             replace(model, effort="low") if model.effort != "low" and "low" in model.supported_efforts else model
             for model in self.models
         ]}
+        self.verifier_output_tokens = max(VERIFIER_OUTPUT_TOKENS, int(env_float(
+            "AGENT_VERIFIER_OUTPUT_TOKENS", VERIFIER_OUTPUT_TOKENS, 16384)))
         self.send = send or self._send
         self.sleep = sleep
+        try:
+            limit = max(1, min(32, int(os.environ.get('AGENT_MAX_INFLIGHT', '4'))))
+        except ValueError:
+            limit = 4
+        with self._semaphore_lock:
+            self._fast_slots = self._fast_semaphores.setdefault(limit,threading.BoundedSemaphore(max(1,limit-1)))
+            self._semaphore = self._semaphores.setdefault(limit, threading.BoundedSemaphore(limit))
 
     def reserve_verifier(self, budget):
         route = self.routes["strong"]
         if route:
             with budget._lock:
-                budget.verifier_reserve = max(
-                    model.cost(VERIFIER_PROMPT_TOKENS, VERIFIER_OUTPUT_TOKENS) for model in route
-                )
+                budget.verifier_reserve = min(budget.cap * .35, max(
+                    model.cost(VERIFIER_PROMPT_TOKENS, self.verifier_output_tokens) for model in route
+                ))
 
     @classmethod
     def from_env(cls):
@@ -236,20 +250,21 @@ class Gateway:
 
         return asyncio.run(bounded())
 
-    def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None):
+    def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None, effort=None, single_attempt=False):
         route = self.routes[tier]
         start = 0 if model_hint is None else model_hint
         with budget._lock:
             stats = budget.stages.setdefault(stage or tier, Counters())
         protect = stage in {"triage", "explorer"}
         max_seconds = STRONG_REQUEST_SECONDS if tier == "strong" else MAX_REQUEST_SECONDS
-        max_output = (VERIFIER_OUTPUT_TOKENS if tier == "strong"
-                      else TRIAGE_OUTPUT_TOKENS if stage == "triage" else OUTPUT_TOKENS)
-        for index in range(start, len(route)):
+        max_output = (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
+                      self.verifier_output_tokens if stage == "verifier" else
+                      VERIFIER_OUTPUT_TOKENS if tier == "strong" else OUTPUT_TOKENS)
+        for index in range(start, min(start+1,len(route)) if single_attempt else len(route)):
             model = route[index]
             body = {
                 "model": model.name, "messages": messages,
-                "max_tokens": max_output, "reasoning_effort": model.effort,
+                "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
             }
             if tools:
                 body["tools"] = tools
@@ -259,8 +274,28 @@ class Gateway:
             reserve = model.cost(reserved_prompt, max_output)
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
+                queued = budget.pool.clock()
+                deadline = budget.request_deadline
+                budget.request_deadline = None
+                fast_slot = False
+                try:
+                    if tier != 'strong':
+                        fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True,protect))
+                        if not fast_slot:
+                            break
+                    if not self._semaphore.acquire(timeout=budget.remaining_time(True,protect)):
+                        if fast_slot:
+                            self._fast_slots.release()
+                        break
+                finally:
+                    if deadline is not None:
+                        budget.request_deadline = deadline + (budget.pool.clock()-queued)
                 if not budget.begin_request(reserve, protect, stats):
+                    self._semaphore.release()
+                    if fast_slot:
+                        self._fast_slots.release()
                     break
+                active_reserve = reserve
                 try:
                     response = self.send(body.copy(), min(max_seconds, budget.remaining_time(True, protect)))
                 except httpx.HTTPStatusError as error:
@@ -293,15 +328,22 @@ class Gateway:
                         if choice.get("finish_reason") == "length":
                             budget.count(stats, "truncated")
                             body["reasoning_effort"] = "none" if "none" in model.supported_efforts else "low"
+                            if stage in {"verifier", "audit"}:
+                                max_output = max(6144, max_output)
+                                body["max_tokens"] = max_output
+                                reserve = model.cost(reserved_prompt, max_output)
                         elif isinstance(choice.get("message"), dict):
                             return index, choice["message"]
                     retry = True
                 finally:
-                    budget.end_request(reserve)
+                    if fast_slot:
+                        self._fast_slots.release()
+                    budget.end_request(active_reserve)
+                    self._semaphore.release()
                 budget.count(stats, "failed_requests")
                 delay = 0.5 * 2 ** attempt
                 attempt += 1
-                if not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True, protect) < delay + 1:
+                if single_attempt or not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True, protect) < delay + 1:
                     break
                 self.sleep(delay)
         return None
