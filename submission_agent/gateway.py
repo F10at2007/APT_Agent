@@ -338,6 +338,35 @@ class Gateway:
 
         return asyncio.run(bounded())
 
+    def _request_body(self, model, messages, tools, json_mode, tier, default_output, effort):
+        max_output = default_output
+        if tier == "verdict" and model.effort != "none":
+            max_output = max(max_output, self.verifier_output_tokens)
+        body = {
+            "model": model.name, "messages": messages,
+            "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
+        }
+        if (tier in {"verdict", "tactics"} and "none" in model.supported_efforts
+                and os.environ.get("ALLOW_CUSTOM_MODEL") == "1"
+                and os.environ.get("AGENT_CUSTOM_MODEL_NONTHINKING") == "1"
+                and all(model.name != official.name for official in MODELS)):
+            body["reasoning_effort"] = "none"
+        if tools:
+            body["tools"] = tools
+        elif json_mode:
+            body["response_format"] = {"type": "json_object"}
+        return body
+
+    @staticmethod
+    def _reservation(model, body, tier):
+        prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
+        output = 6144 if tier in {"verdict", "strong"} else RESERVE_OUTPUT_TOKENS
+        return prompt, model.cost(prompt, min(body["max_tokens"], output))
+
+    def reserve_cost(self, model, messages, *, tier, output_tokens, effort=None, tools=(), json_mode=True):
+        body = self._request_body(model, messages, tools, json_mode, tier, output_tokens, effort)
+        return self._reservation(model, body, tier)[1]
+
     def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None,
                  effort=None, single_attempt=False, model_limit=None, truncation_retry_seconds=None,
                  truncation_retry_messages=None, output_tokens=None, exclude_models=(), stop_on_truncation=False):
@@ -358,30 +387,14 @@ class Gateway:
         while indices:
             index = indices.pop(0)
             model = route[index]
-            max_output = default_output
-            if tier == "verdict" and model.effort != "none":
-                max_output = max(max_output, self.verifier_output_tokens)
-            body = {
-                "model": model.name, "messages": messages,
-                "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
-            }
-            if (tier in {"verdict", "tactics"} and "none" in model.supported_efforts
-                    and os.environ.get("ALLOW_CUSTOM_MODEL") == "1"
-                    and os.environ.get("AGENT_CUSTOM_MODEL_NONTHINKING") == "1"
-                    and all(model.name != official.name for official in MODELS)):
-                body["reasoning_effort"] = "none"
-            if tools:
-                body["tools"] = tools
-            elif json_mode:
-                body["response_format"] = {"type": "json_object"}
+            body = self._request_body(model, messages, tools, json_mode, tier, default_output, effort)
+            max_output = body["max_tokens"]
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
                 headers = {}
                 truncated = False
                 backoff = False
-                reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-                output_reserve = 6144 if tier in {"verdict", "strong"} else RESERVE_OUTPUT_TOKENS
-                reserve = model.cost(reserved_prompt, min(max_output, output_reserve))
+                reserved_prompt, reserve = self._reservation(model, body, tier)
                 fast_slot = False
                 if tier in {"fast", "economy", "hunter", "skeptic"}:
                     fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True, protect))

@@ -36,6 +36,116 @@ TRAIN = Path(__file__).resolve().parents[1] / "data" / "train"
 
 
 class V11RegressionTests(TestCase):
+    def test_audit_explicit_candidate_drop_survives_merge(self):
+        rows = {i: row(i, "security", action="login") for i in ("a", "b")}
+        packet = {"records": {}, "candidate_nodes": [
+            {"cid": "c1", "supporting_log_ids": ["a", "b"], "tactic_ids": []}]}
+        gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4"]'))
+        agent = APTHunterAgent(None, gateway, BudgetPool().allocate(1))
+        with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}), patch.object(
+                gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1"]}'}),
+                (1, {"content": '{"keep":["c1"],"drop_ids":{"c1":["b"]}}'})]):
+            verdict, agreed, disputed = agent._decide(packet, rows, False)
+        self.assertEqual([node.supporting_log_ids for node in verdict], [["a"]])
+        self.assertEqual(agreed, {"a"})
+        self.assertFalse(disputed)
+        wire, aliases = short_packet(packet, rows)
+        for add, dropped in (([], {"b"}), (["n2"], set())):
+            answer = render({"keep": ["c1"], "drop_ids": {"c1": ["n2"]}, "add": add})
+            _, real_ids = read_short_verdict(answer, wire, aliases, {}, return_dropped=True)
+            self.assertEqual(real_ids, dropped)
+        self.assertEqual(read_short_verdict("{}", wire, aliases, {}, return_dropped=True), (None, set()))
+
+    def test_skeptic_count_must_be_outer_projection_and_at_least_three(self):
+        event = row("one", "security", action="login", ts=100)
+        with LogEngine(Path(".")) as engine:
+            for added, count in ((["one"], 1), (["two", "three"], 3)):
+                engine._insert([ROW_VALUES(replace(event, log_id=i)) for i in added])
+                for sql, direct in (
+                        ("SELECT action, max(ts), count(*) FROM logs GROUP BY action", True),
+                        ("SELECT action, coalesce(max(ts), 0), count(*) AS occurrences FROM logs GROUP BY action", True),
+                        ("SELECT action, max(ts), count(*) /* count(*),1 */ FROM logs "
+                         "WHERE 'count(*),2' = 'count(*),2' GROUP BY action", True),
+                        ("WITH q AS (SELECT action, max(ts) AS t, count(*) AS n FROM logs GROUP BY action) "
+                         "SELECT action,t,n FROM q", False),
+                        ("SELECT action, max(ts) AS occurrences, count(*)+0 FROM logs GROUP BY action", False)):
+                    result = engine.query_sql(sql)
+                    self.assertEqual(result["rows"], [["login", 100.0, count]])
+                    proof = "q1:" + json.dumps(result["rows"][0])
+                    receipt = (sql, result["columns"], result["rows"])
+                    self.assertEqual(grounded_challenge(proof, {"q1": receipt}, [event]), direct and count == 3)
+                    self.assertFalse(grounded_challenge(proof, {"q1": (sql, result["rows"])}, [event]))
+
+    def test_gap_reordering_same_tactics_keeps_medium(self):
+        event = row("one", "security", ts=1, action="login")
+        agent = APTHunterAgent(None, None, BudgetPool().allocate(1))
+        old = Candidate(EvidenceNode(["one"], ["TA0002", "TA0008"], "medium"), "Tentative")
+        new = replace(old, node=replace(old.node, tactic_ids=["TA0008", "TA0002"]))
+        batches = [[("lead", old)]]
+        with patch.object(agent, "_investigate", return_value=([new], {"one": event}, {})):
+            agent._hunt([], batches, {"one": event}, True)
+        self.assertEqual(batches, [[("lead", old)]])
+
+    def test_reduced_audit_passes_only_visible_challenges_to_closure(self):
+        rows = {i: row(i, "security", action="login", ts=100) for i in ("kept", "trimmed")}
+        packet = {"records": {}, "candidate_nodes": [
+            {"cid": "c1", "supporting_log_ids": list(rows), "tactic_ids": []}]}
+        challenge = {"cids": ["c1"], "challenge_level": "strong"}
+        mapping = {}
+        full = pack_challenges(packet, [{**challenge, "log_ids": ["kept"]},
+            {**challenge, "log_ids": ["trimmed"], "note": "x" * 8000}], mapping)
+        self.assertEqual(full, set(rows))
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        with LogEngine(Path(".")) as engine:
+            engine._insert(list(map(ROW_VALUES, rows.values())))
+            graph = ProvenanceGraph(engine, [Alert(r, 8, (), ()) for r in rows.values()])
+            agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph)
+            with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "auto"}), patch.object(
+                    gateway, "complete", side_effect=[None, (0, {"content": '{"keep":["c1"]}'})]) as send:
+                verdict, agreed, active = agent._decide(packet, rows, True, effective_disputed=full,
+                                                        challenge_map=mapping)
+            audit = json.loads(send.call_args.args[0][1]["content"])
+            self.assertEqual(len(audit["challenges"]), 1)
+            self.assertEqual(active, {"kept"})
+            with (patch.object(agent, "_triage", return_value=[]),
+                  patch.object(agent, "_fallback_leads", return_value=[]),
+                  patch.object(agent, "_hunt"),
+                  patch.object(agent, "_verification_packet", return_value=(packet, rows)),
+                  patch.object(agent, "_skeptic", return_value=([
+                      {**challenge, "log_ids": list(rows)}], set(rows))),
+                  patch.object(agent, "_decide", return_value=(verdict, agreed, active)),
+                  patch.object(agent, "_label_tactics", side_effect=lambda nodes, _: nodes),
+                  patch("submission_agent.agent.resolve", wraps=resolve) as close):
+                output = agent.run(list(graph.alerts.values()), [])
+            self.assertEqual(close.call_args.kwargs["challenged"], {"kept"})
+            self.assertEqual([n.supporting_log_ids for n in output], [["trimmed"]])
+
+    def test_second_vote_at_gateway_reservation_boundary(self):
+        packet = {"candidate_nodes": [], "records": {}}
+        for margin in (-1e-8, 1e-8):
+            gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4"]'))
+            budget = BudgetPool(scene_count=1).allocate(1)
+            agent = APTHunterAgent(None, gateway, budget)
+            admit = budget.admits_second_vote
+
+            def at_boundary(first, second):
+                budget.cap = budget.spent + second + margin
+                return admit(first, second)
+
+            reply = {"choices": [{"message": {"content": '{"keep":[]}'}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+            with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}), patch.object(
+                    budget, "admits_second_vote", side_effect=at_boundary) as gate, patch.object(
+                    budget, "begin_request", wraps=budget.begin_request) as begin, patch.object(
+                    gateway, "send", return_value=reply) as send:
+                agent._decide(packet, {}, False)
+            gate.assert_called_once()
+            expected = 2 if margin > 0 else 1
+            self.assertEqual(begin.call_count, expected)
+            self.assertEqual(send.call_count, expected)
+            if margin > 0:
+                self.assertEqual(begin.call_args.args[0], gate.call_args.args[1])
+
     def test_blinded_mock_pipeline_scores_unknown_chains_and_rejects_benign_activity(self):
         from scoring.score_predictions_v2 import score_submission
 
@@ -249,8 +359,8 @@ class V11RegressionTests(TestCase):
     def test_skeptic_receipts_require_exact_scoped_sql_facts(self):
         event = row("item", "security", action="login", user="operator")
         sql = "SELECT action, count(*) FROM logs WHERE action='login' GROUP BY action"
-        receipts = {"q1": (sql, [["login", 12], ["login", 2]]),
-                    "q2": ("SELECT canonical_host,count(*) FROM logs GROUP BY canonical_host", [["node.lab", 100]])}
+        receipts = {"q1": (sql, ["action", "count_star()"], [["login", 12], ["login", 2]]),
+                    "q2": ("SELECT canonical_host,count(*) FROM logs GROUP BY canonical_host", ["canonical_host", "count_star()"], [["node.lab", 100]])}
         for claim, expected in (('q1: ["login",12]', True), ('q1: ["login",13]', False),
                                 ('q1: ["login",2]', False), ('q2: ["node.lab",100]', False),
                                 ('q9: ["login",12]', False), ("12 regular logins", False)):
@@ -262,7 +372,7 @@ class V11RegressionTests(TestCase):
         event = row("item", "security", action="login")
         agent = APTHunterAgent(None, None, BudgetPool().allocate(1))
         packet = {"candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["item"]}]}
-        receipts = {"q1": ("SELECT action,count(*) FROM logs GROUP BY action", [["login", 3]])}
+        receipts = {"q1": ("SELECT action,count(*) FROM logs GROUP BY action", ["action", "count_star()"], [["login", 3]])}
         claim = {"group_id": "g1", "challenge_level": "strong", "benign_hypothesis": "Routine login",
                  "sql_evidence": 'q1: ["login",3]'}
         for refs, level in (([], "weak"), (["invalid"], "weak"), (["c1"], "strong")):
@@ -288,7 +398,7 @@ class V11RegressionTests(TestCase):
         with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "auto"}), patch.object(
                 gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1","c2"]}'}),
                                                   (1, {"content": '{"keep":[]}'})]) as complete:
-            verdict, _ = agent._decide(packet, rows, False, effective_disputed=effective)
+            verdict, _, _ = agent._decide(packet, rows, False, effective_disputed=effective)
         self.assertEqual(complete.call_count, 2)
         self.assertEqual([node.supporting_log_ids for node in verdict], [["independent"]])
 
@@ -658,7 +768,7 @@ class V10RegressionTests(TestCase):
                     node = self.node("primary")
                     with patch.object(agent, "_triage", return_value=[]), \
                          patch.object(agent, "_fallback_leads", return_value=[]), \
-                         patch.object(agent, "_decide", return_value=(None, set())), \
+                         patch.object(agent, "_decide", return_value=(None, set(), set())), \
                          patch.object(gateway, "complete", return_value=(0, {"content": render({
                              "c1": {"primary": "TA0005"}})})) as complete:
                         result = agent.run([alert], [alert], retained=[node])
