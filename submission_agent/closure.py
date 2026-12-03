@@ -119,21 +119,74 @@ def _periodic_decoys(graph, core, check):
     return blocked
 
 
-def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, check=lambda: None,
-            preceding_login_ids=frozenset()):
+def incident_links(graph, selected, check=lambda: None):
+    """Yield selected causal pairs, including short same-account sequences of distinct actions."""
+    selected = selected & graph.rows.keys()
+    accounts = defaultdict(list)
+    for ordinal, i in enumerate(sorted(selected)):
+        if ordinal % 256 == 0:
+            check()
+        row = graph.rows[i]
+        for other, kind in _neighbors(graph, i):
+            if other not in selected or other <= i:
+                continue
+            if kind in {"process", "session", "lateral"} or (
+                    kind != "observation" and row.action != graph.rows[other].action):
+                yield i, other
+        user = account(row.user)
+        if row.ts is not None and row.canonical_host and user not in SYSTEM_ACCOUNTS and not user.endswith("$"):
+            accounts[row.canonical_host, user].append(row)
+    for rows in accounts.values():
+        rows.sort(key=lambda row: row.ts)
+        for first, second in zip(rows, rows[1:]):
+            if second.ts - first.ts <= 120 and first.action != second.action:
+                yield first.log_id, second.log_id
+
+
+def incident_components(graph, selected, *, group_hosts=False):
+    groups = {i: i for i in selected}
+
+    def root(i):
+        while groups[i] != i:
+            i = groups[i]
+        return i
+
+    if group_hosts:
+        hosts = {}
+        for i in selected:
+            if i in graph.rows and (host := graph.rows[i].canonical_host):
+                groups[i] = hosts.setdefault(host, i)
+    for a, b in incident_links(graph, set(groups)):
+        groups[root(a)] = root(b)
+    components = {}
+    for i in groups:
+        components.setdefault(root(i), []).append(i)
+    return list(components.values())
+
+
+def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozenset(), fallback=False,
+            check=lambda: None, preceding_login_ids=frozenset()):
     if not nodes:
         return []
     rows = graph.rows
     selected = {i for node in nodes for i in node.supporting_log_ids}
     groups = novel_groups(graph, strong_ids)
+    artifacts = {i for a, b, kind in graph._edge_set if kind in ARTIFACT_EDGES for i in (a, b)}
+    protected = _bounded_closure(graph, artifacts | strong_ids, set())
+    disputed = set(challenged) - protected
     core = set(strong_ids) | set(getattr(graph, "high_lateral", ()))
     core.update(i for ids in groups.values() for i in ids)
-    core.update(i for a, b, kind in graph._edge_set if kind in ARTIFACT_EDGES for i in (a, b))
+    core.update(artifacts)
     core.update(i for i, row in rows.items() if row.action == "http" and
                 WEB_ATTACK.search(row.target or row.command or row.detail))
     if not fallback:
         core.update(i for i in selected if i in graph.alerts and graph.alerts[i].score >= 8)
+    core.difference_update(disputed)
     blocked = _periodic_decoys(graph, core, check)
+    available = selected - blocked - disputed
+    # A corroborated verdict can establish its own incident before host filtering.
+    core.update(available & agreed)
+    core.update(i for pair in incident_links(graph, available, check) for i in pair)
     allowed = _bounded_closure(graph, core, blocked)
     hosts = {rows[i].canonical_host for i in core if i in rows and
              not rows[i].source_type.startswith("zeek_")}
@@ -150,6 +203,17 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
                 keep.append(i)
             elif i in blocked:
                 rejected[i] = "periodic"
+            elif i in disputed:
+                rejected[i] = "skeptic_strong"
+            elif i not in rows:
+                continue
+            elif fallback and not (artifacts or groups) and node.confidence == "high":
+                keep.append(i)
+            elif not core:
+                if i in graph.alerts and graph.alerts[i].score >= 6:
+                    keep.append(i)
+                else:
+                    rejected[i] = "isolated_low_score"
             elif i in rows and rows[i].canonical_host not in hosts and not rows[i].source_type.startswith("zeek_"):
                 rejected[i] = "independent_host"
             elif i in allowed or i in agreed:
@@ -165,7 +229,7 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
               file=sys.stderr)
 
     def append(ids, tactics):
-        ids = [i for i in dict.fromkeys(ids) if i not in emitted and i not in blocked]
+        ids = [i for i in dict.fromkeys(ids) if i not in emitted and i not in blocked and i not in disputed]
         if ids:
             result.append(EvidenceNode(ids, list(tactics), "high"))
             emitted.update(ids)
@@ -236,7 +300,7 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
                 if record.action == "create" and (stop := unique_termination(graph.engine, record)):
                     observations.extend((stop, *expand(graph.engine, stop)))
             for evidence in observations:
-                if evidence.log_id not in emitted and evidence.log_id not in blocked:
+                if evidence.log_id not in emitted and evidence.log_id not in blocked and evidence.log_id not in disputed:
                     ids.append(evidence.log_id)
                     emitted.add(evidence.log_id)
     if fallback:

@@ -14,10 +14,11 @@ from unittest.mock import patch
 
 import httpx
 
-from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, TACTIC_LABELER, compact_history,
+from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, Lead, TACTIC_LABELER, compact_history,
+                                    grounded_challenge,
                                     incident_record_ids, message_bytes, read_nodes, read_short_verdict,
                                     reconcile_votes, render, short_packet, shrink_verifier)
-from submission_agent.closure import novel_groups, resolve
+from submission_agent.closure import ARTIFACT_EDGES, novel_groups, resolve
 from submission_agent.corroboration import expand, same_action, unique_termination
 from submission_agent.detection import Alert, evaluate
 from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, parse_models
@@ -32,6 +33,255 @@ from submission_agent.signals import PRECEDING_LOGIN, strong_signals
 
 TRAIN = Path(__file__).resolve().parents[1] / "data" / "train"
 
+
+class V11RegressionTests(TestCase):
+    def test_blinded_mock_pipeline_scores_unknown_chains_and_rejects_benign_activity(self):
+        from scoring.score_predictions_v2 import score_submission
+
+        actor = {"user": "temporary-operator", "logon_id": "61"}
+        unknown = [
+            row("exec", "ecar", ts=1, action="create", image="/opt/client", **actor),
+            row("directory", "security", ts=2, action="ad_access", **actor),
+            row("ticket", "security", ts=3, action="kerberos", **actor),
+            replace(row("remote", "security", ts=4, action="explicit_login", user=actor["user"],
+                        src_ip="192.0.2.25", detail="LogonType=3"), canonical_host="second.lab"),
+            replace(row("egress", "zeek_conn", ts=5, action="conn", user=actor["user"],
+                        dst_ip="203.0.113.25", detail="orig_bytes=5000000 resp_bytes=100"), canonical_host="second.lab"),
+        ]
+        web = [
+            row("web-entry", "web", ts=100, action="http", target="/synthetic-entry", detail="POST 200"),
+            row("web-child", "ecar", ts=101, action="create", image="/tmp/test-worker", pid="41", **actor),
+            row("web-stage", "ecar", ts=102, action="file_write", target="/tmp/test-artifact", pid="41", **actor),
+        ]
+        benign = [replace(row(f"admin-{i:02}", "security", ts=90 + i * 60, action="login",
+                              user="scheduler", src_ip="192.0.2.40", detail="LogonType=10"),
+                          canonical_host="maintenance.lab") for i in range(60)]
+        benign.extend(replace(row(f"health-{i:02}", "zeek_http", ts=95 + i * 60, action="http",
+                                  target="/status", detail="GET 200"), canonical_host="maintenance.lab")
+                      for i in range(20))
+        cases = [
+            ("unknown", unknown, dict(zip((item.log_id for item in unknown),
+                                         ("TA0002", "TA0007", "TA0006", "TA0008", "TA0010")))),
+            ("web", [*web, *benign], {"web-entry": "TA0001", "web-child": "TA0002", "web-stage": "TA0002"}),
+            ("benign", benign, {}),
+        ]
+        for name, events, expected in cases:
+            with (self.subTest(scene=name),
+                  patch.dict(os.environ, {"DISABLE_LEGACY_SIGNALS": "1", "AGENT_VERIFIER_VOTES": "auto"}),
+                  LogEngine(Path(".")) as engine):
+                engine._insert(list(map(ROW_VALUES, events)))
+                chosen = dict(expected)
+                if name == "web":
+                    chosen.update({"admin-00": "TA0008", "health-00": "TA0011"})
+                alerts = [Alert(event, 8 if event.log_id == "web-entry" else 6,
+                                (chosen[event.log_id],), ("synthetic telemetry",))
+                          for event in events if event.log_id in chosen]
+                graph = ProvenanceGraph(engine, alerts)
+                if name == "unknown":
+                    self.assertFalse(novel_groups(graph))
+                    self.assertFalse(getattr(graph, "high_lateral", ()))
+                    self.assertFalse({kind for _, _, kind in graph._edge_set} & ARTIFACT_EDGES)
+                observed = []
+
+                def send(body, _seconds):
+                    messages = body["messages"]
+                    prompt, packet = messages[0]["content"], json.loads(messages[1]["content"])
+                    if "You are Triage" in prompt:
+                        visible = {node["log_id"] for group in packet["candidate_clusters"] for node in group}
+                        visible.update(node["log_id"] for story in packet["candidate_storylines"] for node in story["nodes"])
+                        anchors = [i for i in chosen if i in visible]
+                        reply = {"leads": [{"lead_id": "incident", "anchor_ids": anchors, "focus": "Find linked steps"}]
+                                 if anchors else []}
+                    elif "You are the Gap Hunter" in prompt or "You are the Second-Chance Hunter" in prompt:
+                        reply = {"nodes": []}
+                    elif "You are Skeptic" in prompt:
+                        group = next((group for group in packet["candidate_groups"]
+                                      if any(event.get("canonical_host") == "maintenance.lab"
+                                             for event in group["events"])), None)
+                        if group and not any(message["role"] == "tool" for message in messages):
+                            observed.append("query_sql")
+                            query = ("SELECT canonical_host, count(*) FROM logs "
+                                     "WHERE canonical_host='maintenance.lab' GROUP BY 1")
+                            return {"choices": [{"message": {"tool_calls": [{"id": "baseline", "type": "function",
+                                "function": {"name": "query_sql", "arguments": render({"sql": query})}}]}}],
+                                "usage": {"prompt_tokens": 30, "completion_tokens": 10}}
+                        if group:
+                            result = next(json.loads(message["content"]) for message in messages
+                                          if message["role"] == "tool")
+                            reply = {"challenges": [{"group_id": group["group_id"], "cids": group["cids"],
+                                "challenge_level": "strong", "benign_hypothesis": "Recurring maintenance activity",
+                                "sql_evidence": f"{result['receipt']}: {render(result['rows'][0])}"}]}
+                        else:
+                            reply = {"challenges": []}
+                    elif "You are Explorer" in prompt:
+                        visible = {item["event"]["log_id"] for item in packet["anchors"]}
+                        visible.update(item["log_id"] for item in packet["context"])
+                        reply = {"nodes": [{"supporting_log_ids": [i], "tactic_ids": [tactic],
+                                            "rationale": "Observed synthetic evidence", "confidence": "high"}
+                                           for i, tactic in chosen.items() if i in visible]}
+                    elif "You are Verifier" in prompt:
+                        reply = {"keep": [item["cid"] for item in packet["candidate_nodes"]]}
+                        observed.extend(item["challenge_level"] for item in packet["challenges"])
+                    else:
+                        reply = {}
+                    return {"choices": [{"message": {"content": render(reply)}}],
+                            "usage": {"prompt_tokens": 30, "completion_tokens": 10}}
+
+                gateway = Gateway("http://localhost", "test", parse_models("hy4"), send=send)
+                agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph,
+                                       storylines=graph.storylines())
+                self.assertFalse(strong_signals(engine, alerts, lambda: None))
+                nodes = agent.run(alerts, [])
+                ids = {item.log_id for item in events}
+                prediction = build_prediction(engine, nodes, {item.row.log_id: item.score for item in alerts},
+                                              ids, closed=True)
+                validate_prediction(prediction, ids)
+                gold_tactics = {}
+                for i, tactic in expected.items():
+                    gold_tactics.setdefault(tactic, []).append(i)
+                report = score_submission({"ta_physical_ids": gold_tactics, "physical_id_set": list(expected),
+                    "storyline_attack_steps": {f"S{index}": [i] for index, i in enumerate(expected, 1)}}, prediction)
+                self.assertEqual(report["storyline_attack_steps"]["hit_steps"], len(expected))
+                self.assertGreaterEqual(report["physical_id_set"]["f1"], .8)
+                self.assertGreaterEqual(report["ta_stage"]["f1"], .8)
+                if name == "web":
+                    self.assertIn("query_sql", observed)
+                    self.assertIn("strong", observed)
+                    self.assertEqual(set(prediction["physical_id_set"]), expected.keys())
+                if name == "benign":
+                    self.assertEqual(prediction, empty_prediction())
+
+    def test_sql_limits_and_evidence_registration(self):
+        with LogEngine(Path(".")) as engine:
+            records = [row(f"record-{i:03}", "ecar", ts=i, action="create", detail="界" * 160)
+                       for i in range(100)]
+            engine._insert(list(map(ROW_VALUES, records)))
+            for sql in ("", "SELECT 1; SELECT 2", "DELETE FROM logs", "CREATE TABLE x(a int)",
+                        "SELECT * FROM pragma_database_list()", "SELECT * FROM information_schema.tables",
+                        "SELECT * FROM query('SELECT 1')", "SELECT * FROM read_text('missing.txt')",
+                        "SELECT getenv('UNKNOWN')", "SELECT * FROM \"missing.csv\"",
+                        "WITH x AS (SELECT * FROM logs) DELETE FROM logs"):
+                with self.subTest(sql=sql), self.assertRaises(ValueError):
+                    engine.query_sql(sql)
+            result = engine.query_sql("/* evidence */ WITH x AS (SELECT log_id FROM logs "
+                                      "WHERE action='create') SELECT * FROM x ORDER BY log_id;")
+            self.assertEqual(result["columns"], ["log_id"])
+            self.assertEqual(result["rows"], [[item.log_id] for item in records[:30]])
+            self.assertTrue(result["truncated"])
+            small = engine.query_sql("SELECT log_id, detail FROM logs ORDER BY log_id", max_chars=300)
+            self.assertTrue(small["truncated"])
+            self.assertLessEqual(len(render(small)), 300)
+            with self.assertRaises(TimeoutError):
+                engine.query_sql("SELECT sum(a.ts*b.ts*c.ts*d.ts) FROM logs a, logs b, logs c, logs d",
+                                 timeout_seconds=.08)
+            self.assertEqual(engine.query_sql("SELECT count(*) FROM logs")["rows"], [[100]])
+            agent = APTHunterAgent(engine, None, BudgetPool().allocate(1))
+            seen = {}
+            result = agent._tool("query_sql", {"sql": "SELECT log_id FROM logs ORDER BY log_id"}, seen, 4000)
+            self.assertEqual(set(seen), {record[0] for record in result["rows"]})
+
+    def test_statistical_dimensions_rank_and_exclude_common_groups(self):
+        items = [
+            row("rare-process", "ecar", ts=1, action="create", parent="/bin/service", image="/tmp/python"),
+            row("plain-process", "ecar", ts=2, action="create", parent="/bin/service", image="/srv/worker"),
+            row("rare-auth", "security", ts=3, action="explicit_login", user="reviewer", src_ip="192.0.2.21"),
+            row("loopback", "security", ts=3, action="login", user="reviewer", src_ip="127.0.0.2"),
+            row("dns-entropy", "zeek_dns", ts=4, action="dns", target="q1w2e3r4t5y6u7i8o9p0aszx.example"),
+            row("dns-simple", "zeek_dns", ts=4, action="dns", target="aaaaaaaaaaaaaaaaaaaaaaaaaaa.example"),
+            row("post", "zeek_http", ts=5, action="http", detail="POST 200", target="/synthetic"),
+            row("egress", "zeek_conn", ts=5, action="conn", dst_ip="198.51.100.21",
+                detail="SF orig_bytes=5000000 resp_bytes=100"),
+            row("external-first", "ecar", ts=6, action="flow", image="/opt/client", dst_ip="203.0.113.4"),
+            row("external-repeat", "ecar", ts=7, action="flow", image="/opt/client", dst_ip="203.0.113.4"),
+            row("rare-sensitive", "security", ts=8, action="clear_log"),
+            row("ordinary-sensitive", "security", ts=9, action="script_block"),
+        ]
+        for i in range(3):
+            items.extend((row(f"common-process-{i}", "ecar", ts=20+i, action="create",
+                              image="/tmp/daemon", parent="/bin/service"),
+                          row(f"common-auth-{i}", "security", ts=20+i, action="login",
+                              user="repeated", src_ip="192.0.2.10")))
+        with LogEngine(Path(".")) as engine:
+            engine._insert(list(map(ROW_VALUES, items)))
+            outliers = engine.statistical_anomalies()
+            top = engine.statistical_anomalies(4)
+        self.assertEqual({item["dimension"] for item in top}, {"process", "authentication", "network", "sensitive"})
+        grouped = {dimension: [item["log_id"] for item in outliers if item["dimension"] == dimension]
+                   for dimension in {item["dimension"] for item in outliers}}
+        self.assertEqual(grouped["process"], ["rare-process", "plain-process"])
+        self.assertEqual(grouped["authentication"], ["rare-auth"])
+        self.assertEqual(grouped["network"], ["dns-entropy", "egress", "post", "external-first"])
+        self.assertEqual(grouped["sensitive"], ["rare-sensitive", "ordinary-sensitive"])
+
+    def test_hunters_are_exclusive_and_do_not_reuse_lead_seeds_or_candidates(self):
+        anchor = row("covered", "ecar", ts=1000, action="create")
+        gap = row("omitted", "ecar", ts=1002, action="kerberos")
+        lead = Lead("first", [Alert(anchor, 6, ("TA0002",), ())], "review")
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        with LogEngine(Path(".")) as engine:
+            engine._insert(list(map(ROW_VALUES, (anchor, gap))))
+            agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1))
+            agent.outliers = [{"log_id": i, "priority": 4} for i in ("covered", "omitted")]
+            candidate = Candidate(EvidenceNode(["covered", "omitted"], ["TA0006"], "high"), "Correlated evidence")
+            existing = Candidate(EvidenceNode(["covered"], ["TA0002"], "high"), "Observed execution")
+            for stage, batches, seen in (
+                    ("gap", [[("first", existing)]], {"covered": anchor}),
+                    ("second_chance", [], {})):
+                if stage == "second_chance":
+                    candidate = replace(candidate, node=replace(candidate.node, supporting_log_ids=["omitted"]))
+                with patch.object(agent, "_investigate", return_value=([candidate], {"omitted": gap}, {})) as search:
+                    agent._hunt([lead], batches, seen, True)
+                args, options = search.call_args
+                self.assertEqual(options["stage"], stage)
+                self.assertEqual(batches[-1][0][1].node.supporting_log_ids, ["omitted"])
+                self.assertIn("omitted", seen)
+                if stage == "gap":
+                    self.assertEqual(args[0]["search_interval"], [-2600, 4600])
+                    self.assertEqual(args[0]["covered_tactics"], ["TA0002"])
+                else:
+                    self.assertEqual([item["log_id"] for item in args[0]["seeds"]], ["omitted"])
+            with patch.object(agent, "_investigate") as search:
+                agent.outliers = []
+                agent._hunt([lead], [], {}, False)
+                search.assert_not_called()
+
+    def test_skeptic_receipts_require_exact_scoped_sql_facts(self):
+        event = row("item", "security", action="login", user="operator")
+        sql = "SELECT canonical_host, count(*) FROM logs WHERE canonical_host='node.lab' GROUP BY 1"
+        receipts = {"q1": (sql, [["node.lab", 12]])}
+        for claim, expected in (('q1: ["node.lab",12]', True), ('q1: ["node.lab",13]', False),
+                                ('q9: ["node.lab",12]', False), ("12 regular logins", False)):
+            self.assertEqual(grounded_challenge(claim, receipts, [event]), expected)
+        self.assertFalse(grounded_challenge('q1: ["node.lab",12]', {},
+                                             [event]))
+        self.assertFalse(grounded_challenge('q1: ["node.lab",12]', receipts,
+                                             [replace(event, canonical_host="other.lab")]))
+
+    def test_economy_routing_and_sequential_optional_cutoffs(self):
+        gateway = Gateway("http://localhost", "test", parse_models(
+            '["glm-5.3","hy4","deepseek-v4.1-flash","glm-5.3-flash","hy4-flash"]'))
+        self.assertEqual(gateway.routes["skeptic"][0].name, "glm-5.3-flash")
+        self.assertEqual(gateway.routes["hunter"][0].name, "deepseek-v4.1-flash")
+        self.assertEqual(gateway.routes["economy"][0].name, "glm-5.3-flash")
+        budget = BudgetPool(cap=19, scene_count=21, spent=17.9).allocate(1)
+        agent = APTHunterAgent(None, gateway, budget)
+        with patch.object(gateway, "complete", return_value=(0, {"content": '{"nodes":[]}'})) as complete:
+            agent._investigate({}, {}, "test", stage="gap", steps=1)
+        self.assertEqual(complete.call_args.kwargs["tier"], "economy")
+        now = [0]
+        budget = BudgetPool(seconds=130, clock=lambda: now[0]).allocate(1)
+        agent = APTHunterAgent(None, gateway, budget)
+        event = row("one", "ecar", ts=1, action="create")
+        packet = {"confirmed_anchors": [{"log_id": "one"}], "candidate_nodes": [], "storylines": []}
+        with patch.object(agent, "_investigate", return_value=([], {}, {})) as investigate:
+            agent.outliers = [{"priority": 5, "log_id": "one"}]
+            agent._hunt([], [], {}, True)
+            investigate.assert_not_called()
+            agent._skeptic(packet, {"one": event})
+            investigate.assert_called_once()
+            now[0] = 15
+            agent._skeptic(packet, {"one": event})
+            investigate.assert_called_once()
 
 class V10RegressionTests(TestCase):
     @staticmethod
@@ -152,25 +402,28 @@ class V10RegressionTests(TestCase):
             self.assertEqual([(m.name, m.effort) for m in gateway.routes["verdict"]],
                              [("glm-5.3", "low"), ("hy4", "low"), ("deepseek-v4.1-flash", "low")])
             self.assertEqual([(m.name, m.effort) for m in gateway.routes["tactics"]],
-                             [("hy4", "none"), ("deepseek-v4.1-flash", "none")])
+                             [("hy4", "low"), ("deepseek-v4.1-flash", "low"), ("glm-5.3", "low")])
             agent = APTHunterAgent(None, gateway, budget)
-            simultaneous = Barrier(2, timeout=3)
+            order = []
 
             def send(messages, *args, model_hint, **kwargs):
-                if expected == 2:
-                    simultaneous.wait()
+                order.append((model_hint, budget.remaining_time(True)))
                 return model_hint, {"content": '{"keep":[],"add":[]}'}
 
             with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}), \
                     patch.object(gateway, "complete", side_effect=send) as complete:
                 agent._decide({"candidate_nodes": [], "records": {}}, {}, False)
                 self.assertEqual(complete.call_count, expected)
-                self.assertTrue(all("output_tokens" not in call.kwargs for call in complete.call_args_list))
+                self.assertEqual([item[0] for item in order], list(range(expected)))
+                self.assertTrue(all(call.kwargs["output_tokens"] == 8192 for call in complete.call_args_list))
+                self.assertAlmostEqual(order[0][1], 95, delta=1)
+                if expected == 2:
+                    self.assertAlmostEqual(order[1][1], 75, delta=1)
 
         with patch.dict(os.environ, {"ALLOW_CUSTOM_MODEL": "1", "AGENT_CUSTOM_MODEL_NONTHINKING": "1"}):
             custom = Gateway("http://localhost", "test", parse_models("custom-model"))
         self.assertEqual(custom.routes["verdict"][0].effort, "low")
-        self.assertEqual(custom.routes["tactics"][0].effort, "none")
+        self.assertEqual(custom.routes["tactics"][0].effort, "low")
 
     def test_tactics_require_confirmed_primary_or_two_secondary_nodes(self):
         rows = [row(f"id-{i}", "ecar", ts=i, action="command") for i in range(6)]
@@ -262,8 +515,10 @@ class V10RegressionTests(TestCase):
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(record) for record in (remote, anchor)])
             graph = ProvenanceGraph(engine, [alert])
-            result = resolve(graph, [self.node("admin"), self.node("confirmed")], {"confirmed"}, agreed={"admin"})
+            result = resolve(graph, [self.node("admin"), self.node("confirmed")], {"confirmed"})
+            confirmed = resolve(graph, [self.node("admin"), self.node("confirmed")], {"confirmed"}, agreed={"admin"})
         self.assertEqual([i for node in result for i in node.supporting_log_ids], ["confirmed"])
+        self.assertEqual([i for node in confirmed for i in node.supporting_log_ids], ["admin", "confirmed"])
 
     def test_cross_process_load_adds_writer_and_loader_lifecycles(self):
         artifact = "/opt/work/example.dll"
@@ -911,6 +1166,8 @@ class BudgetTests(TestCase):
                 elif turn == 3:
                     message = {"content": json.dumps({"nodes": [node(expected), node("pr-child", "medium"),
                                                                  node("pr-other"), node("pr-later", "medium")]})}
+                elif "You are Skeptic" in payload["messages"][0]["content"]:
+                    message = {"content": '{"challenges":[]}'}
                 elif "You are Verifier" in payload["messages"][0]["content"]:
                     packet = json.loads(payload["messages"][1]["content"])
                     chosen = [item["cid"] for item in packet["candidate_nodes"]
@@ -980,32 +1237,30 @@ class BudgetTests(TestCase):
         self.assertEqual(set(result["ta_physical_ids"]), {"TA0002", "TA0005"})
         self.assertEqual(result["ta_physical_ids"]["TA0005"], ["pr-clear"])
         self.assertEqual(len(result["ta_physical_ids"]["TA0002"]), 3)
-        self.assertEqual(len(requests), 6)
+        decisions = [body for _, body in requests if "You are Verifier" in body["messages"][0]["content"]]
+        tactics = [body for _, body in requests if "Label the observed behavior" in body["messages"][0]["content"]]
         self.assertNotIn("tools", requests[0][1])
         first = json.loads(requests[1][1]["messages"][1]["content"])
         self.assertTrue({"pr-child", "pr-other", "pr-later"} <= {record["log_id"] for record in first["context"]})
         self.assertEqual({tool["function"]["name"] for tool in requests[1][1]["tools"]},
-                         {"inspect_logs", "search_logs", "trace_lateral", "expand_subgraph"})
+                         {"inspect_logs", "search_logs", "trace_lateral", "expand_subgraph", "query_sql"})
         self.assertTrue(any(message["role"] == "tool" and "pr-child" in message["content"]
                             for message in requests[2][1]["messages"]))
         self.assertIn("tools", requests[2][1])
-        packet = json.loads(requests[3][1]["messages"][1]["content"])
+        packet = json.loads(decisions[0]["messages"][1]["content"])
         self.assertEqual({node["confidence"] for node in packet["candidate_nodes"]}, {"high", "medium"})
         self.assertEqual(len(packet['confirmed_anchors']), 1)
         self.assertNotIn('pr-', render(packet))
         self.assertEqual(len(packet["records"]), len(index) - 1)
-        self.assertNotIn("tools", requests[3][1])
-        self.assertEqual(requests[3][1]["response_format"], {"type": "json_object"})
-        self.assertCountEqual([body["model"] for _, body in requests],
-                              ["glm-5.3"] * 2 + ["deepseek-v4.1-flash"] * 4)
-        self.assertIn("calls=6 failed_calls=0 prompt_tokens=1800 completion_tokens=300", stderr.getvalue())
-        self.assertIn("Label the observed behavior", requests[5][1]["messages"][0]["content"])
-        for turn, (route, body) in enumerate(requests):
+        self.assertNotIn("tools", decisions[0])
+        self.assertEqual(decisions[0]["response_format"], {"type": "json_object"})
+        self.assertEqual([body["model"] for body in decisions], ["glm-5.3", "deepseek-v4.1-flash"])
+        self.assertIn(f"calls={len(requests)} failed_calls=0", stderr.getvalue())
+        for route, body in requests:
             self.assertEqual(route, "/v1/chat/completions")
-            effort = "none" if turn == 5 else "low"
-            self.assertEqual(body["reasoning_effort"], effort)
+            self.assertEqual(body["reasoning_effort"], "low")
             self.assertNotIn("thinking", body)
-        self.assertEqual([body["max_tokens"] for _, body in requests[3:]], [8192, 8192, 3072])
+        self.assertEqual([body["max_tokens"] for body in decisions + tactics], [8192, 8192, 3072])
 
     def test_runner_processes_scenarios_concurrently_before_marking_done(self):
         gate = Barrier(2, timeout=5)
@@ -1315,14 +1570,16 @@ class BudgetTests(TestCase):
                                 canonical_host=f"host-{i}"), 8, (), ("alert",)) for i in range(2)]
         gateway = Gateway("http://localhost", "test", parse_models("hy4-flash"))
 
-        def complete(_messages, _tools, _budget, **options):
+        def complete(_messages, _tools, _budget, *_args, **options):
             if options["stage"] == "triage":
                 return 0, {"content": json.dumps({"leads": [
                     {"lead_id": str(i), "anchor_ids": [alert.row.log_id], "focus": "launch"}
                     for i, alert in enumerate(alerts)
                 ]})}
+            if options["stage"] in {"gap", "skeptic"}:
+                return 0, {"content": '{"nodes":[],"challenges":[]}'}
             self.assertEqual(options["tier"], "verdict")
-            self.assertEqual(budget.remaining_time(True), 65)
+            self.assertEqual(budget.remaining_time(True), 75 if options["stage"] == "audit" else 95)
             packet = json.loads(_messages[-1]["content"])
             self.assertEqual([node["lead_id"] for node in packet["candidate_nodes"]], ["0", "1"])
             return 0, {"content": '{"keep":[],"add":[]}'}
@@ -1346,7 +1603,8 @@ class BudgetTests(TestCase):
                     patch.object(agent, "investigate", side_effect=investigate) as explored:
                 self.assertEqual(agent.run(alerts, []), [])
             self.assertEqual(explored.call_count, 2)
-            self.assertEqual(requests.call_count, 3)
+            self.assertEqual([call.kwargs["stage"] for call in requests.call_args_list],
+                             ["triage", "gap", "skeptic", "verifier", "audit"])
             self.assertIsNone(budget.request_deadline)
 
     def test_explorer_finalizes_with_less_than_twenty_protected_seconds(self):
@@ -1427,10 +1685,14 @@ class BudgetTests(TestCase):
                         ]}
                         if failure == "cost":
                             budget.spent = budget.cap
+                    elif "You are the Gap Hunter" in body["messages"][0]["content"]:
+                        document = {"nodes": []}
+                    elif "You are Skeptic" in body["messages"][0]["content"]:
+                        document = {"challenges": []}
                     else:
                         self.assertEqual(body["model"], "glm-5.3")
                         self.assertGreater(timeout, 0)
-                        self.assertLessEqual(timeout, 65)
+                        self.assertLessEqual(timeout, 95)
                         raise TimeoutError("simulated network timeout")
                     return {"choices": [{"message": {"content": json.dumps(document)}}]}
 
@@ -1444,7 +1706,8 @@ class BudgetTests(TestCase):
                 prediction = build_prediction(engine, [*nodes, EvidenceNode(["anchor"], ["TA0002"], "high")],
                                               {}, {"anchor", "medium"})
                 self.assertEqual(prediction["physical_id_set"], ["anchor"])
-                self.assertEqual(budget.stage_errors, {"verifier": 1, "audit": 1})
+                self.assertEqual(budget.stage_errors,
+                                 {"verifier": 1} if failure == "cost" else {"verifier": 1, "audit": 1})
                 self.assertEqual(budget.stages["verifier"].calls, 0 if failure == "cost" else 4)
                 self.assertEqual(budget.stages["verifier"].timeouts, 0 if failure == "cost" else 4)
 
@@ -1648,15 +1911,15 @@ class ProvenanceTests(TestCase):
                 content = {'keep': [], 'add': []} if kwargs['stage'] == 'verifier' else (
                     {'keep': [], 'add': [['n1']]} if kwargs['stage'] == 'audit' else {})
                 return 0, {'content': json.dumps(content)}
-            with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': '1'}), \
+            with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': 'auto'}), \
                  patch.object(agent, '_triage', return_value=[Lead('one', [alert], 'review')]), \
                  patch.object(agent, 'investigate', return_value=([], {})), \
                  patch.object(agent, '_verification_packet', return_value=({'candidate_nodes': [], 'records': {}, 'storylines': [graph.describe(story)]}, {'pr-audit': anchor})), \
                  patch.object(gateway, 'complete', side_effect=complete):
                 result = agent.run([alert], [])
             self.assertEqual(result[0].supporting_log_ids, ['pr-audit'])
-            self.assertEqual([item['stage'] for item in calls], ['verifier', 'audit', 'tactics'])
-            self.assertEqual(calls[1]['model_hint'], 1)
+            self.assertEqual([item['stage'] for item in calls], ['skeptic', 'skeptic', 'verifier', 'audit', 'tactics'])
+            self.assertEqual(calls[3]['model_hint'], 1)
 
     def test_extended_event_parsing(self):
         from submission_agent.records import windows, ecar, zeek
@@ -1747,12 +2010,13 @@ class GateOneRegressionTests(TestCase):
         launched = row('launched', 'ecar', ts=2, action='create', image='/tmp/tool')
         node = EvidenceNode(['launched'], ['TA0002'], 'high')
         stages = []
-        responses = {'triage': {'leads': []}, 'verifier': {'keep': ['c1']}, 'tactics': {}}
+        responses = {'triage': {'leads': []}, 'gap': {'nodes': []}, 'skeptic': {'challenges': []},
+                     'verifier': {'keep': ['c1']}, 'tactics': {}}
 
         def complete(*_args, stage, **options):
             stages.append(stage)
             if stage == 'verifier':
-                self.assertNotIn('model_limit', options)
+                self.assertEqual(options['model_limit'], 1)
             return 0, {'content': render(responses[stage])}
 
         gateway = Gateway('https://example.test', 'test', parse_models('hy4'))
@@ -1765,7 +2029,7 @@ class GateOneRegressionTests(TestCase):
                 self.assertEqual({i for item in agent.run([], []) for i in item.supporting_log_ids},
                                  {'launched', 'written'})
             explore.assert_called_once()
-        self.assertEqual(stages, ['triage', 'verifier', 'tactics'])
+        self.assertEqual(stages, ['triage', 'gap', 'skeptic', 'verifier', 'tactics'])
 
     def test_systemd_routine_and_windows_system_clear_log(self):
         from submission_agent.records import windows
@@ -1941,9 +2205,11 @@ class GateOneRegressionTests(TestCase):
                 'rare_sessions':[{'rows':['anchor'],'detail':'long context '*100} for _ in range(4)]}
         calls=[]
         def complete(messages,*args,**kwargs):
+            if kwargs['stage'] == 'skeptic':
+                return 0, {'content': '{"challenges":[]}'}
             calls.append((len(messages[1]['content'].encode()),kwargs['model_hint']))
             return 0,{'content':'bad' if len(calls)==1 else '{"add":[]}'}
-        with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': '1'}), \
+        with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': 'auto'}), \
              patch.object(agent,'_triage',return_value=[Lead('test',[alert],'inspect')]), \
              patch.object(agent,'investigate',return_value=([],{})), \
              patch.object(agent,'_verification_packet',return_value=(packet,{'anchor':evidence})), \
@@ -2030,6 +2296,10 @@ class GateOneRegressionTests(TestCase):
                             shown.update(n['log_id'] for c in packet['candidate_clusters'] for n in c)
                             selected = sorted(shown & expected.keys())
                             answer={'leads':[{'lead_id':'one','anchor_ids':selected,'focus':'Investigate linked events'}] if selected else []}
+                        elif 'You are the Gap Hunter' in prompt or 'You are the Second-Chance Hunter' in prompt:
+                            answer = {'nodes': []}
+                        elif 'You are Skeptic' in prompt:
+                            answer = {'challenges': []}
                         elif 'You are Explorer' in prompt:
                             shown=[item['event']['log_id'] for item in packet['anchors']]
                             answer={'nodes':[{'supporting_log_ids':[i],'tactic_ids':[expected[i]],'confidence':'high','rationale':'Observed test evidence'} for i in shown if i in expected]}

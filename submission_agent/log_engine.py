@@ -6,8 +6,10 @@ import json
 import math
 from operator import attrgetter
 from pathlib import Path
+import re
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 import duckdb
@@ -63,6 +65,50 @@ SOURCE_ORDER = """
 NETWORK = "'flow','conn','ssl','http','dns','files'"
 REMOTE = "'login','share','service','task','create'"
 ACCOUNT_SQL = """trim(split_part(list_last(string_split(lower("user"), chr(92))), '@', 1))"""
+SQL_START = re.compile(r"\A(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*(?:select|with)\b", re.I)
+SQL_LITERAL = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/")
+SQL_DENY = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|COPY|EXPORT|IMPORT|LOAD|"
+    r"INSTALL|PRAGMA|CALL|GLOB|HTTP)\b|\b(?:READ_|HTTPS?://)", re.I,
+)
+SQL_FUNCTIONS = frozenset("""
+    count count_star approx_count_distinct sum avg min max median stddev stddev_pop quantile_cont
+    first last arg_min arg_max lower upper trim ltrim rtrim length substr substring split_part
+    replace regexp_matches regexp_extract starts_with ends_with contains concat abs round floor ceil
+    greatest least nullif ifnull date_trunc date_part to_timestamp epoch lag lead row_number rank
+    dense_rank strftime list string_agg + - * / % // ** ~~ !~~ ~~* !~~* like_escape not_like_escape
+""".split())
+
+
+def _validate_query_tree(tree):
+    statements = tree.get("statements", [])
+    if len(statements) != 1 or tree.get("error"):
+        raise ValueError("Expected one supported SELECT statement")
+    tables = {"logs"}
+    nodes = []
+    pending = [statements]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            nodes.append(item)
+            ctes = item.get("cte_map", {}).get("map", [])
+            tables.update(cte["key"].casefold() for cte in ctes)
+            pending.extend(item.values())
+    for node in nodes:
+        kind = node.get("type")
+        if kind == "BASE_TABLE":
+            if (node["table_name"].casefold() not in tables or node.get("catalog_name")
+                    or node.get("schema_name", "").casefold() not in {"", "main"}):
+                raise ValueError("Only logs and query-local CTEs are available")
+        if kind in ("TABLE_FUNCTION", "RECURSIVE_CTE_NODE", "PIVOT"):
+            raise ValueError("Unsupported SQL source")
+        if "function_name" in node:
+            name = node["function_name"].casefold()
+            if ((name and name not in SQL_FUNCTIONS) or node.get("schema") or node.get("catalog")
+                    or node.get("export_state")):
+                raise ValueError("Unsupported SQL function")
 SOURCE_PRIORITY = {name: rank for rank, name in enumerate(("ecar", "sysmon", "syslog", "zeek_conn"))}
 SYSTEM_ACCOUNTS = {"", "-", "system", "local system", "local service", "network service",
                    "anonymous logon", "root", "daemon", "nobody"}
@@ -114,7 +160,10 @@ class LogEngine:
             self.db = duckdb.connect(config={
                 "threads": 2, "memory_limit": "512MB", "temp_directory": self.scratch.name,
                 "preserve_insertion_order": False,
+                "autoload_known_extensions": False, "autoinstall_known_extensions": False,
             })
+            self.db.execute("SET enable_external_access = false")
+            self.db.execute("SET lock_configuration = true")
             self.db.execute(f'CREATE TABLE logs ({STRUCT}, PRIMARY KEY (log_id))')
         except Exception:
             if hasattr(self, "db"):
@@ -140,6 +189,73 @@ class LogEngine:
     def fetch_all(self, sql, parameters=None):
         with self.query(sql, parameters) as result:
             return result.fetchall()
+
+    def query_sql(self, sql, timeout_seconds=5, max_chars=4000):
+        if not isinstance(sql, str):
+            raise ValueError("Expected SQL text")
+        sql = sql.strip().removesuffix(";").rstrip()
+        if (len(sql) > 8000 or ";" in sql or not SQL_START.match(sql)
+                or SQL_DENY.search(SQL_LITERAL.sub(" ", sql))):
+            raise ValueError("Expected one read-only SELECT or WITH statement")
+        timeout = min(5, float(timeout_seconds))
+        max_chars = min(4000, int(max_chars))
+        result = {"columns": [], "rows": [], "truncated": True}
+
+        def encoded():
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+
+        if max_chars < len(encoded()):
+            raise ValueError("SQL result limit is too small")
+        deadline = time.monotonic() + timeout
+        if timeout <= 0 or not self._db_lock.acquire(timeout=timeout):
+            raise TimeoutError("SQL query expired")
+        expired = threading.Event()
+
+        def interrupt():
+            expired.set()
+            self.db.interrupt()
+
+        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            tree = self.db.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+            _validate_query_tree(json.loads(tree))
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError("SQL query expired")
+            # One additional row is counted by the engine and indicates overflow at the 30-row boundary.
+            cursor = self.db.execute(f"""
+                SELECT *, count(*) OVER () AS _total
+                FROM (SELECT * FROM (
+                    {sql}
+                ) AS _limited LIMIT 31) AS _q LIMIT 30
+            """)
+            result["columns"] = [column[0] for column in cursor.description[:-1]]
+            if len(encoded()) > max_chars:
+                result["columns"] = []
+                return result
+            while (values := cursor.fetchone()) is not None:
+                row, total = list(values[:-1]), values[-1]
+                result["rows"].append(row)
+                if len(encoded()) + 1 > max_chars:
+                    result["rows"].pop()
+                    break
+                result["truncated"] = total > 30
+            if values is not None:
+                result["truncated"] = True
+            elif not result["rows"] and len(encoded()) + 1 <= max_chars:
+                result["truncated"] = False
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError("SQL query expired")
+            return json.loads(encoded())
+        except duckdb.InterruptException:
+            raise TimeoutError("SQL query expired") from None
+        except duckdb.Error:
+            raise ValueError("Unsupported or invalid evidence query") from None
+        finally:
+            timer.cancel()
+            timer.join()
+            self._db_lock.release()
 
     def load(self, grouped, check_deadline):
         batch = []
@@ -170,6 +286,79 @@ class LogEngine:
         if not ids:
             return []
         return self.select("log_id IN (SELECT unnest(?::VARCHAR[]))", [list(ids)], len(ids))
+
+    def statistical_anomalies(self, limit=24):
+        """Rank rare telemetry within each dimension, then round-robin the four rankings."""
+        limit = max(0, min(96, int(limit)))
+        if not limit:
+            return []
+        rows = self.fetch_all(f"""
+            WITH process AS (
+                SELECT log_id, 'process' AS dimension, ts,
+                       count(*) OVER (PARTITION BY canonical_host, lower(parent), lower(image)) AS frequency,
+                       CASE WHEN regexp_matches(lower(replace(image, chr(92), '/')),
+                                      '(^|/)(tmp|temp|downloads|appdata|home|users|opt)/') THEN 3 ELSE 0 END
+                       + CASE WHEN regexp_matches(lower(image),
+                                      '(powershell|pwsh|python[0-9.]*|wscript|cscript|bash|sh)([.]exe)?$')
+                              THEN 2 ELSE 0 END
+                       + CASE WHEN length(command) >= 120 THEN 2 ELSE 0 END AS priority
+                FROM logs WHERE action = 'create' AND image <> '' AND canonical_host <> ''
+                  AND NOT regexp_matches(lower(image), '(update|updater|updatehelper|trustedinstaller|tiworker)([.]exe)?$')
+            ), auth AS (
+                SELECT log_id, 'authentication' AS dimension, ts,
+                       count(*) OVER (PARTITION BY canonical_host, {ACCOUNT_SQL}, src_ip) AS frequency,
+                       CASE WHEN action = 'explicit_login' THEN 3 WHEN action = 'share' THEN 2 ELSE 1 END AS priority
+                FROM logs WHERE action IN ('login', 'explicit_login', 'share')
+                  AND {ACCOUNT_SQL} NOT IN ('', '-', 'anonymous logon')
+                  AND NOT regexp_matches(src_ip, '^($|-|127[.]|::1$|0[.]0[.]0[.]0$|::$)')
+            ), network_input AS (
+                SELECT log_id, action, ts, target, detail, dst_ip,
+                       count(*) OVER (PARTITION BY action, lower(image), dst_ip, dst_port) AS frequency,
+                       row_number() OVER (PARTITION BY action, lower(image), dst_ip, dst_port
+                                          ORDER BY ts NULLS LAST, log_id) AS occurrence,
+                       count(*) OVER (PARTITION BY action, lower(target)) AS target_frequency,
+                       lower(split_part(target, '.', 1)) AS label,
+                       try_cast(regexp_extract(detail, 'orig_bytes=([0-9]+)', 1) AS DOUBLE) AS outbound,
+                       try_cast(regexp_extract(detail, 'resp_bytes=([0-9]+)', 1) AS DOUBLE) AS inbound
+                FROM logs WHERE action IN ('flow','conn','dns','http')
+            ), network AS (
+                SELECT log_id, 'network' AS dimension, ts,
+                       CASE WHEN action IN ('dns','http') THEN target_frequency ELSE frequency END AS frequency,
+                       CASE WHEN action = 'dns' AND length(label) >= 24 AND target_frequency <= 2
+                                      AND list_entropy(string_split(label, '')) >= 3.5 THEN 5
+                            WHEN action = 'http' AND upper(split_part(detail, ' ', 1)) = 'POST'
+                                      AND target_frequency <= 2 THEN 4
+                            WHEN outbound >= 1048576 AND outbound >= 8 * greatest(inbound, 1) THEN 5
+                            WHEN action IN ('flow','conn') AND occurrence = 1 AND frequency <= 2
+                                      AND NOT regexp_matches(dst_ip,
+                                      '^(|[-]|0|10|127|169[.]254|192[.]168|172[.](1[6-9]|2[0-9]|3[01])|22[4-9]|23[0-9])[.]|^(::|f[cd]|fe[89ab]|ff)|^$|^-$',
+                                      'i') THEN 2 ELSE 0 END AS priority
+                FROM network_input
+            ), sensitive AS (
+                SELECT log_id, 'sensitive' AS dimension, ts,
+                       count(*) OVER (PARTITION BY canonical_host, action, lower(image)) AS frequency,
+                       CASE WHEN action IN ('clear_log','timestomp','account_change') THEN 5 ELSE 3 END AS priority
+                FROM logs WHERE action IN ('clear_log','wmi','timestomp','ad_access','kerberos',
+                                           'script_block','account_change')
+            ), ranked AS (
+                SELECT *, row_number() OVER (PARTITION BY dimension
+                    ORDER BY priority DESC, frequency, ts NULLS LAST, log_id) AS dimension_rank
+                FROM (
+                    SELECT * FROM process WHERE frequency <= 2 AND (priority > 0 OR
+                        log_id IN (SELECT log_id FROM logs WHERE NOT regexp_matches(
+                            lower(replace(image, chr(92), '/')), '^(/(usr/)?s?bin/|[a-z]:/windows/)')))
+                    UNION ALL SELECT * FROM auth WHERE frequency <= 2
+                    UNION ALL SELECT * FROM network WHERE priority > 0
+                    UNION ALL SELECT * FROM sensitive WHERE frequency <= 2
+                )
+            )
+            SELECT log_id, dimension, frequency, priority FROM ranked
+            ORDER BY dimension_rank, priority DESC, dimension, log_id LIMIT ?
+        """, [limit])
+        records = {row.log_id: row for row in self.by_ids([item[0] for item in rows])}
+        return [{"dimension": dimension, "frequency": frequency, "priority": priority,
+                 **compact(records[log_id])}
+                for log_id, dimension, frequency, priority in rows]
 
     def scene_summary(self, alerts, strong_ids):
         from .detection import external

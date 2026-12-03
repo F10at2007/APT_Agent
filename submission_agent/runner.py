@@ -112,7 +112,7 @@ def main():
                       scene_count=len(indexes))
     gateway = Gateway.from_env()
     try:
-        concurrency = max(1, min(3, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
+        concurrency = max(1, min(2, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
     except ValueError:
         concurrency = 2
     concurrency = min(concurrency, len(indexes))

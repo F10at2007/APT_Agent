@@ -118,6 +118,7 @@ class BudgetPool:
     spent: float = 0.0
     scene_count: int = 1
     in_flight: float = field(default=0.0, init=False)
+    started_scenes: int = field(default=0, init=False)
     deadline: float = field(init=False)
     lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
@@ -126,6 +127,7 @@ class BudgetPool:
 
     def allocate(self, remaining, concurrency=1):
         with self.lock:
+            self.started_scenes += 1
             now = self.clock()
             avail_time = max(0, self.deadline - now)
             share = min(360, avail_time * min(1, max(1, concurrency) / max(1, remaining)))
@@ -193,14 +195,18 @@ class SceneBudget:
             self.count(stats, "calls")
             return True
 
+    def projected_cost(self, extra=0.0):
+        with self.pool.lock, self._lock:
+            observed = self.pool.spent + self.pool.in_flight + extra
+            started = max(1, self.pool.started_scenes, self.pool.scene_count - self.remaining_scenes + 1)
+            remaining = max(0, self.pool.scene_count - started)
+            per_scene = max(observed / started, self.spent + self._in_flight + extra)
+            return observed + per_scene * remaining
+
     def admits_second_vote(self, first_cost, second_cost):
         with self.pool.lock, self._lock:
-            projected = max(self.spent + first_cost + second_cost, self.pool.spent /
-                            max(1, self.pool.scene_count - self.remaining_scenes + 1))
             return (self.admits(first_cost + second_cost)
-                    and self.pool.spent + self.pool.in_flight
-                    + first_cost + second_cost + projected * (self.remaining_scenes - 1)
-                    <= min(17, self.pool.cap))
+                    and self.projected_cost(first_cost + second_cost) <= min(16.5, self.pool.cap))
 
     def end_request(self, reserve):
         with self.pool.lock, self._lock:
@@ -242,15 +248,16 @@ class Gateway:
             replace(model, effort="low") if model.effort != "low" and "low" in model.supported_efforts else model
             for model in self.models
         ]}
-        no_thinking = {"hy4", "deepseek-v4.1-flash"}
-        official = {model.name for model in MODELS}
         self.routes["verdict"] = self.routes["strong"]
-        tactics = [
-            replace(model, effort="none") if model.name in no_thinking or
-            (model.name not in official and "none" in model.supported_efforts) else model
-            for model in self.routes["strong"]
-        ]
-        self.routes["tactics"] = [model for model in tactics if model.name in no_thinking] or tactics
+        for tier, preferred in {
+            "tactics": ("hy4", "deepseek-v4.1-flash"),
+            "skeptic": ("glm-5.3-flash", "deepseek-v4.1-flash"),
+            "hunter": ("deepseek-v4.1-flash", "glm-5.3-flash"),
+            "economy": ("glm-5.3-flash", "hy4-flash", "deepseek-v4.1-flash"),
+        }.items():
+            order = {name: position for position, name in enumerate(preferred)}
+            self.routes[tier] = sorted(self.routes["strong"],
+                                       key=lambda model: order.get(model.name, len(order)))
         self.verifier_output_tokens = max(VERIFIER_OUTPUT_TOKENS, int(env_float(
             "AGENT_VERIFIER_OUTPUT_TOKENS", VERIFIER_OUTPUT_TOKENS, 16384)))
         self.send = send or self._send
@@ -333,14 +340,14 @@ class Gateway:
 
     def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None,
                  effort=None, single_attempt=False, model_limit=None, truncation_retry_seconds=None,
-                 truncation_retry_messages=None, output_tokens=None, exclude_models=()):
+                 truncation_retry_messages=None, output_tokens=None, exclude_models=(), stop_on_truncation=False):
         route = self.routes[tier]
         start = 0 if model_hint is None else model_hint
         stage = stage or tier
         with budget._lock:
             stats = budget.stages.setdefault(stage, Counters())
-        protect = stage in {"triage", "explorer"}
-        max_seconds = STRONG_REQUEST_SECONDS if tier in {"strong", "verdict"} else MAX_REQUEST_SECONDS
+        protect = stage in {"triage", "explorer", "gap", "second_chance", "skeptic"}
+        max_seconds = 95 if tier == "verdict" else STRONG_REQUEST_SECONDS if tier == "strong" else MAX_REQUEST_SECONDS
         default_output = output_tokens or (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
                           self.verifier_output_tokens if stage in {"verifier", "audit"} else OUTPUT_TOKENS)
         end = len(route) if model_limit is None else min(len(route), start + model_limit)
@@ -374,7 +381,7 @@ class Gateway:
                 budget.request_deadline = None
                 fast_slot = False
                 try:
-                    if tier == 'fast':
+                    if tier in {"fast", "economy", "hunter", "skeptic"}:
                         fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True,protect))
                         if not fast_slot:
                             break
@@ -466,6 +473,8 @@ class Gateway:
                     budget.end_request(active_reserve)
                     self._semaphore.release()
                 budget.count(stats, "failed_requests")
+                if truncated and stop_on_truncation:
+                    return None
                 if truncated and tier == "verdict" and indices:
                     indices.sort(key=lambda i: "none" not in route[i].supported_efforts)
                     if "none" in route[indices[0]].supported_efforts or "none" not in model.supported_efforts:
