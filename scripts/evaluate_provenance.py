@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -14,9 +15,9 @@ from submission_agent.provenance import ProvenanceIndex, operation_cues
 from submission_agent.records import LogRecord, grouped_index, norm, windows
 
 
-def summarize(engine, name):
+def summarize(engine, name, graph_type=ProvenanceIndex):
     started = time.monotonic()
-    graph = ProvenanceIndex(engine).build()
+    graph = graph_type(engine).build()
     return dict(name=name, graph_seconds=round(time.monotonic() - started, 3), stats=graph.stats,
                 candidates=[dict(id=chain.chain_id, admissible=chain.admissible, score=round(chain.score, 3),
                                  truncated=chain.truncated, nodes=len(chain.rows), actors=len(chain.actors),
@@ -25,7 +26,7 @@ def summarize(engine, name):
                             for chain in graph.chains])
 
 
-def external(archive):
+def external(archive, graph_type=ProvenanceIndex):
     """Translate OTRF's flat Windows event JSON to the existing Windows parser schema.
 
     Original endpoint events alone establish lifecycles; never invent process starts.
@@ -34,7 +35,7 @@ def external(archive):
     started = time.monotonic()
     with LogEngine(Path('.')) as engine, zipfile.ZipFile(archive) as fixture:
         rows = []
-        for item in fixture.infolist():
+        for file_number, item in enumerate(fixture.infolist()):
             if item.is_dir():
                 continue
             with fixture.open(item) as stream:
@@ -49,17 +50,17 @@ def external(archive):
                         adapted['ProcessId'] = data['SourceProcessId']
                     if 'SourceProcessGUID' in data:
                         adapted['SourceProcessGuid'] = data['SourceProcessGUID']
-                    row = LogRecord(f'pr-external-{number}', item.filename, number, source)
+                    row = LogRecord(f'pr-external-{file_number}-{number}', item.filename, number, source)
                     windows(row, adapted)
                     row.canonical_host = norm(row.host)
                     rows.append(row)
         engine._insert([ROW_VALUES(row) for row in rows])
-        report = summarize(engine, 'OTRF/empire_mimikatz_logonpasswords')
+        report = summarize(engine, 'OTRF/' + archive.stem, graph_type)
         report.update(sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), events=len(rows),
                       actions=dict(Counter(row.action for row in rows)),
                       sensitive_memory_or_credential_observations=sum(
                           any(cue[0] in {'credential_access', 'process_memory_read'} for cue in operation_cues(row)) for row in rows),
-                      limitation='No event-level gold or live model confirmation; atomic capture may omit process creation and later stages.')
+                      limitation='No event-level gold or live model confirmation; counts are graph coverage, not detection accuracy.')
         report['total_seconds'] = round(time.monotonic() - started, 3)
         return report
 
@@ -69,24 +70,32 @@ def main():
     parser.add_argument('--data-root', type=Path)
     parser.add_argument('--external-zip', type=Path)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--baseline-image', type=Path)
     args = parser.parse_args()
+    if args.baseline_image:
+        from benchmark_chains import archived_graph
+        graph_type, source_hash = archived_graph(args.baseline_image)
+    else:
+        graph_type = ProvenanceIndex
+        source_hash = hashlib.sha256(Path(inspect.getfile(ProvenanceIndex)).read_bytes()).hexdigest()
     reports = []
     if args.data_root:
         for index in sorted(args.data_root.glob('*/Label_Index.json')):
             started = time.monotonic()
             with LogEngine(index.parent / 'data') as engine:
                 engine.load(grouped_index(index, index.parent / 'data'), lambda: None)
-                report = summarize(engine, index.parent.name)
+                report = summarize(engine, index.parent.name, graph_type)
                 report['events'] = engine.db.execute('SELECT count(*) FROM logs').fetchone()[0]
             report['total_seconds'] = round(time.monotonic() - started, 3)
             print(json.dumps({key: value for key, value in report.items() if key != 'candidates'}), flush=True)
             reports.append(report)
     if args.external_zip:
-        report = external(args.external_zip)
+        report = external(args.external_zip, graph_type)
         print(json.dumps({key: value for key, value in report.items() if key != 'candidates'}), flush=True)
         reports.append(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(dict(mode='offline graph diagnostics; no model confirmation or score claims',
+                                          graph_source_sha256=source_hash,
                                           reports=reports), indent=2), encoding='utf-8')
 
 

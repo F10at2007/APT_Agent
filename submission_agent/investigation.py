@@ -10,6 +10,9 @@ class Investigation:
 
 def plan_investigations(rule_clusters, chains, strong_ids, budget):
     maximum = min(12, max(4, int(budget.cap / 0.08)))
+    # A fraction of a 21-scene deadline cannot fund twelve multi-round tasks.
+    # Keep useful time per task; an exhausted scene should schedule nothing.
+    maximum = min(maximum, max(0, int(budget.remaining_time(True) / 20)))
     graph, covered, per_host = [], set(strong_ids), {}
     remaining = [chain for chain in chains if chain.admissible
                  and len((chain.cues.keys() & chain.supported_ids) - strong_ids) >= 2]

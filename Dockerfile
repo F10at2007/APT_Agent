@@ -6,7 +6,7 @@ ARG AGENT_TRACK=B
 ENV AGENT_TRACK=${AGENT_TRACK}
 
 LABEL org.opencontainers.image.title="DataCon APT log investigation agent"
-LABEL org.opencontainers.image.version="8.0.0"
+LABEL org.opencontainers.image.version="10.0.0"
 LABEL contest.contract.version="2"
 LABEL contest.runner.module="submission_agent.runner"
 

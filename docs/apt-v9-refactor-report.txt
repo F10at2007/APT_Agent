@@ -1,0 +1,111 @@
+v9 候选：缺失生命周期与跨主机攻击链重构（2026-12-02）
+
+范围与已有工作
+基于现有脏工作区中的 v8 实现增量修改；没有回滚或覆盖其他未提交功能。
+改动集中于 submission_agent/provenance.py、离线诊断与压力基准。
+不读取 Label.json 作推理，不运行日志内命令，不调用个人付费模型，不上传平台。
+本报告描述候选覆盖的改进，不宣称 B 榜分数或未知攻击检测准确率已经提高。
+
+研究依据（本轮重新阅读作者/会议页面）
+CROSSHOUND：https://github.com/01WarpDrive/CROSSHOUND
+借鉴主机与网络独立建模、五元组与时间互证、利用关系连接分散异常。
+MuSAR：https://github.com/zisenXu/MuSAR
+借鉴跨主机与主机内事件分别归一化、在事件层面关联攻击活动。
+NODLINK：https://www.ndss-symposium.org/ndss-paper/nodlink-an-online-system-for-fine-grained-apt-attack-detection-and-investigation/
+借鉴有界调查和细粒度子图选择，避免引入无法在当前预算内验证的大型模型。
+Sometimes Simpler is Better：https://www.usenix.org/conference/usenixsecurity25/presentation/bilot
+采用同输入、同标注粒度的旧版对比，并区分图覆盖、最终判定和比赛成绩。
+这些是工程设计依据；没有复制论文实现、引入 GNN 依赖或声称完成论文复现。
+
+已实现
+1. 缺失创建事件的源内身份恢复。
+   仅对稳定 GUID 组恢复观测区间，要求同主机、传感器、PID、映像，存在的用户/会话字段唯一。
+   区间内其他 GUID、创建/退出边界、已有活动创建实例、同时首事件歧义均会阻止恢复。
+   每条归属操作必须携带相同 GUID；无 GUID 的间插事件不自动吸附。
+   锚点仍为真实物理操作，action 不改写为 create；模型上下文明示未观察到创建。
+   当前恢复区间最长两小时；超过时仍保守拒绝，避免跨越未观测重启。
+2. 先按操作价值排序，再执行每动作六条、总节点与总进程上限。
+   敏感读取、高危注册表、注入、日志清除等优先于普通读写。
+   修正只有最早六条同类记录进入上下文的问题；原始种子仍强制保留。
+3. 远程执行双向调查。
+   从本机连接验证远端观测、唯一登录、账号与会话，再收集远端实例操作。
+   从远端高危种子反查登录和五元组，重走同一校验函数，再加入本机发送实例。
+   不因同主机、同 PID、同账号或邻近时间就建立移交关系；歧义保持拒绝。
+   保留全局进程、节点、候选、费用与时间上限；源内父子边补上会话冲突检查。
+4. 新增固定压力基准 scripts/benchmark_chains.py。
+   九类模式各三个种子，共 27 场景；每场景 600 条正常背景，另有两条交错活动。
+   含完整链、缺失创建、晚出现敏感操作、PID 复用、GUID/会话冲突、身份缺失、
+   跨主机移交、跨传感器三秒时钟偏差和跨传感器会话冲突。
+   原始 v8 模块从 dist/apt-agent_b-v8.tar 内存读取；不替换当前源码、不执行镜像入口。
+   所有输入逐场景 SHA256 固定，标签仅由评价器持有；不传给图构建。
+   输出候选操作直接覆盖、完整链覆盖、负例候选数、上下文规模与耗时。
+5. 扩展真实公开日志诊断，支持同适配器运行 v8 与 v9。
+   多文件 ZIP 的物理 ID 加入文件序号，避免同一行号产生重复主键。
+   名称取自输入归档，不再把所有外部数据标成 Mimikatz。
+
+验证：实现与复杂合成对比
+116 项测试全部通过（含新增 10 项缺失身份、跨主机、冲突、准入与预算回归）。
+本机沙箱内本地 HTTP 模拟模型测试无响应，停止后改在沙箱外运行，全套约 11 秒通过。
+27 场景的金标操作共 96 条：v8 检索 66 条，v9 检索 96 条。
+完整候选链：v8 18/30，v9 30/30；十二个负例场景的候选数均为零。
+这些是模板化压力/机制测试，不能代替独立真实数据金标或 B 榜盲测。
+结果：.local-output/v9-fixed-v8-chains.json、.local-output/v9-final-chains.json。
+
+验证：真实外部采集日志
+来源 OTRF Security-Datasets，不是本项目合成的攻击记录。
+APT29 Day 1：https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29/day1
+获取 URL：https://raw.githubusercontent.com/OTRF/Security-Datasets/master/datasets/compound/apt29/day1/apt29_evals_day1_manual.zip
+ZIP SHA256：98a073140860560d70080ace9142961be4f64b4862bae892d62d0f254d0fdbe5。
+196,081 条事件，保留原文件与顺序，不按攻击标签过滤背景。
+v8 可归属操作 118,168，未归属 45,144；v9 可归属 127,665，未归属 35,841。
+v8 实例 898，v9 实例 969（其中恢复观测实例 71）。
+图处理约 1.717 秒 → 2.336 秒；两个版本各有一个满足组合条件的独立候选。
+结果：.local-output/v9-fixed-v8-apt29.json、.local-output/v9-apt29-external.json。
+本数据目前没有映射为本赛题粒度的逐物理记录金标，未调用新模型确认；不报告 F1 或攻击步骤召回。
+
+既有 Mimikatz 原子采集 ZIP SHA256：bb4c057b62d781be5426e011872ba1a15070c07afbb24848a14458f4b22b06fb。
+6,026 条记录，v8 可归属 27，未归属 636；v9 可归属 458，未归属 214。
+恢复观测实例 23；仍没有完整可准入独立链。单条内存访问不能直接认定为凭据窃取。
+结果：.local-output/v9-fixed-v8-external.json、.local-output/v9-provenance-evaluation.json。
+
+验证：比赛训练集回归
+真实入口、关闭模型：A1 31.7460、A2 100、A3 100，平均 77.2487；与 v8 相同。
+结果：.local-output/v9-offline-training/summary.json；所有答案与 done.txt 完整，退出码为零。
+历史平台 v5 回答回放：A1 85、A2 100、A3 100，平均 95；75 条金标全命中，零误报。
+结果：.local-output/v9-platform-v5-replay.json。新增图任务未使用不对应的旧模型回答。
+回放验证确定性旧路径没有退化，不是新模型运行成绩。
+A1 尚缺四类 TA；当前改动未声称解决语义标注失分。
+
+复现（PowerShell；替换输出名，避免覆盖需要保留的结果）
+& 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe' -m unittest discover -s 'D:\Codeproject\APT_Agent\tests' -v
+& 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe' 'D:\Codeproject\APT_Agent\scripts\benchmark_chains.py' --baseline-image 'D:\Codeproject\APT_Agent\dist\apt-agent_b-v8.tar' --output 'D:\Codeproject\APT_Agent\.local-output\v9-recheck-baseline.json'
+& 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe' 'D:\Codeproject\APT_Agent\scripts\benchmark_chains.py' --output 'D:\Codeproject\APT_Agent\.local-output\v9-recheck-current.json'
+& 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe' 'D:\Codeproject\APT_Agent\scripts\evaluate_provenance.py' --external-zip 'D:\Codeproject\APT_Agent\.local-output\external-fixtures\apt29_evals_day1_manual.zip' --output 'D:\Codeproject\APT_Agent\.local-output\v9-recheck-external.json'
+
+构建与发布校验（已补齐）
+根据用户引用聊天 01a23527-cbb1-7090-8c70-340c6e479a65 读取并核实历史步骤。
+Docker 位于 C:\Users\lurui\AppData\Local\Programs\DockerDesktop\resources\bin\docker.exe，使用 desktop-linux。
+先前只查 PATH 和默认安装目录得出“没有 Docker”的判断不完整，现已纠正。
+构建脚本新增 -DockerPath / -DockerContext，以及用户目录自动查找；Dockerfile 版本为 9.0.0。
+已构建 apt-agent:b-v9，在断网且训练数据只读的 Linux/amd64 容器中通过全部 116 项测试。
+容器三题离线均分 77.248677，退出码为零，全部 predict.json 与 done.txt 完整。
+结果：.local-output/container-d8eecaf957654b1c8ba6a4be1782632d/summary.json。
+容器压力对比固定输入 SHA256 完全一致，候选链覆盖仍为 18/30 → 30/30，负例候选保持零。
+结果：.local-output/v9-container-v8-chains.json、.local-output/v9-container-current-chains.json。
+APT29 外部 196,081 条事件在断网容器诊断中可归属 127,665 条，与本机结果一致。
+结果：.local-output/v9-container-apt29.json。
+额外诊断首次发现哈希工具假定源码与脚本同目录；现改为定位实际导入模块，重跑全部额外诊断通过。
+
+B 榜提交包：dist/apt-agent_b-v9.tar，68,868,608 字节，运行时预算已实测为 20 元。
+SHA256：bb0e89a69fa2dd58ad97ef1bd575d800a882fb6991a2764274c52820767e2fc0。
+A 榜提交包：dist/apt-agent_a-v9.tar，68,869,120 字节，运行时预算已实测为 3 元。
+SHA256：3d3b468ef3a1e1f6817002a177556dc4f2b2a624c0edb8e3e8bdd57513ca1e55。
+A 包从同一个 B 镜像派生，仅改变 AGENT_TRACK；两包入口、root 用户、linux/amd64 均已核实。
+scripts/verify_submission.py 逐字节校验两份导出归档中的 18 个业务源码文件，与当前工作区一致。
+校验器检查归档中没有模型凭据环境变量、.env 或训练数据目录。
+结果：.local-output/v9-B-package-verification.json、.local-output/v9-A-package-verification.json。
+旧 v8 包保留；没有向平台上传，没有调用个人付费模型。
+尚无完整外部逐事件金标、真实模型 v9 回归和 B 榜新提交结果；最终检测提升仍需这些验证。
+
+下次构建使用新标签，避免覆盖归档：
+pwsh -File 'D:\Codeproject\APT_Agent\scripts\build_submission.ps1' -Track B -Tag b-v10 -DockerContext desktop-linux -Python 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe'

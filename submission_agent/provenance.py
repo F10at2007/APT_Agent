@@ -87,7 +87,8 @@ class AttackChain:
     def context(self, max_chars=14000):
         ordered = sorted(self.rows, key=lambda item: (item not in self.cues, self.rows[item].ts or 0, item))
         result = {'chain_id': self.chain_id, 'candidate_only': True, 'truncated': self.truncated,
-                  'operations': [], 'relations': []}
+                  'operations': [], 'relations': [],
+                  'identity_note': 'A non-create identity anchor is a real observed operation; process creation was not observed.'}
         if len(json.dumps(result)) > max_chars:
             return None
         for record_id in ordered:
@@ -261,6 +262,8 @@ class ProvenanceIndex:
             SELECT m.*, CASE
                 WHEN l.action IN ('inject','clear_log','access_process','task','service','wmi') THEN 4
                 WHEN l.action = 'read' AND regexp_matches(lower(l.target), 'shadow|ntds\\.dit|/sam$|/security$|/\\.ssh/id_') THEN 4
+                WHEN l.action IN ('registry','file_write') AND regexp_matches(lower(l.target),
+                    'bootexecute|authentication packages|currentversion[\\\\/]run|systemd/system|/etc/cron|servicedll') THEN 4
                 WHEN l.action = 'registry' THEN 3
                 WHEN l.action IN ('file_write','flow','create') THEN 2 ELSE 0 END AS priority
             FROM pg_members m JOIN logs l ON m.log_id = l.log_id""")

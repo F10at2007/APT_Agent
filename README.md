@@ -2,6 +2,16 @@
 
 本工程已在初始工程上接入 DuckDB 日志检索、行为检测、多源证据关联和模型工具调用。运行时只读取日志及无标签索引，`Label.json` 仅供容器外评分。以下保留官方数据与提交合同，并补充当前实现的验证方式。
 
+当前 B 榜源码为 v10：新增独立事件语义发现与两轮逐记录审阅，解决“没有旧强根或完整图组合就整体拒绝”的覆盖限制；补齐 PowerShell 脚本块，按剩余时间调度调查。新通道仅在 `AGENT_TRACK=B` 启用，保留 A 榜回归路径。B 榜新包为 `dist/apt-agent_b-v10.tar`，已通过 127 项容器测试、三题离线回归与 19 个源码文件一致性校验，预算为 20 元。真实外部日志对比、失败试验、部分标注限制及费用均记录在 `docs/apt-b-v10-improvement-report.txt`。该版没有已验证的 B 榜新分数。
+
+上一轮 v9 改动：在源内稳定 GUID、PID、映像、用户与会话一致且没有生命周期冲突时，以首条真实操作作为缺失创建事件的身份锚点；不伪造创建日志。增加高价值操作优先检索和经过五元组、账号、唯一登录校验的双向跨主机调查，继续展开远端操作。模型仍须逐操作确认后才能进入答案。
+
+v9 已通过 116 项测试；27 个含正常背景、交叉链、缺失事件、跨传感器时钟偏差及身份冲突的合成场景，完整候选链覆盖从 v8 的 18/30 提升至 30/30，负例场景候选数保持为零。该指标仅是合成候选召回，不能当作最终检测准确率或 B 榜成绩。另已完成 OTRF APT29 Day 1 的 196,081 条真实采集日志对比。方法、限制、原始结果与复现命令见 `docs/apt-v9-refactor-report.txt`。
+
+v9 已完成 Docker 构建、116 项断网容器测试、三题离线回归及提交归档校验。B 榜使用 `dist/apt-agent_b-v9.tar`（20 元预算），A 榜使用 `dist/apt-agent_a-v9.tar`（3 元预算）。两包均为 `linux/amd64`，入口与 18 个业务源码文件已核对；未上传平台。
+
+这台机器的 Docker 位于用户目录 `C:\Users\lurui\AppData\Local\Programs\DockerDesktop\resources\bin\docker.exe`，使用 `desktop-linux` 上下文。构建脚本支持 `-DockerPath` / `-DockerContext`，并会在 PATH 未配置时查找用户目录安装。
+
 v8 增加独立的攻击链候选通道：全量源内进程生命周期索引 → 创建镜像互证、文件版本写入/执行/加载、网络五元组与登录会话关系 → 有界候选子图 → 模型逐操作确认 → 证据准入。新链无需命中旧强规则。罕见程度用于排序，主机相同或时间相近不能直接合并进程；候选本身不会自动写入答案。
 
 `submission_agent/provenance.py` 实现关系索引与候选子图，`investigation.py` 负责覆盖优先调度和共享预算。场景间分配预算后，每个调查任务再分配独立费用和时间份额；任务用不完的份额留给后续任务。B 默认总预算上限 20 元，A 为 3 元。缺少进程创建记录的日志仍是图通道的覆盖限制。验证方法与结果见 `docs/apt-v8-refactor-report.txt`。
@@ -19,10 +29,10 @@ v8 增加独立的攻击链候选通道：全量源内进程生命周期索引 �
 Windows 可安装 Docker Desktop 并启用 WSL 2 后端。Docker 就绪后执行：
 
 ```powershell
-pwsh -File 'D:\Codeproject\APT_Agent\scripts\build_submission.ps1' -Track B -Tag b-v8 -Python 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe'
+pwsh -File 'D:\Codeproject\APT_Agent\scripts\build_submission.ps1' -Track B -Tag b-v10 -DockerContext desktop-linux -Python 'D:\Codeproject\APT_Agent\.venv\Scripts\python.exe'
 ```
 
-构建脚本依次构建 `linux/amd64` 镜像、在断网且数据只读的容器中验证全部训练场景，再导出 `dist/apt-agent_b-v8.tar` 并显示 SHA256。只有验证通过才导出镜像；这一步仍不能验证真实模型网关效果。原生 Python 评测不能替代容器验证，A 榜训练成绩也不能代表 B 榜成绩。
+构建脚本依次构建 `linux/amd64` 镜像、在断网且数据只读的容器中验证全部训练场景，再导出 `dist/apt-agent_b-v10.tar` 并显示 SHA256。只有验证通过才导出镜像；这一步仍不能验证真实模型网关效果。原生 Python 评测不能替代容器验证，A 榜训练成绩也不能代表 B 榜成绩。归档已存在时请选择新标签。
 
 仓库当前只维护这套比赛实现，入口为 `python -m submission_agent.runner`。单元测试在仓库根目录运行：
 

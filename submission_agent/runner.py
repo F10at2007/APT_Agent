@@ -16,6 +16,7 @@ from .prediction import EvidenceNode, build_prediction, empty_prediction, valida
 from .provenance import ProvenanceIndex
 from .records import grouped_index
 from .signals import PRECEDING_LOGIN, strong_signals
+from .semantic import SemanticDiscovery, merge_direct
 from .tactic_review import TacticReviewer
 
 
@@ -60,6 +61,18 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
             print(f'[runner] provenance_error={type(error).__name__}', file=sys.stderr)
         if gateway.models:
             nodes = []
+            direct_nodes = []
+            if os.environ.get('AGENT_TRACK', 'A').upper() == 'B':
+                # Reserve half the remaining scene time/cost for independent
+                # discovery. Accepted events do not become legacy trusted roots.
+                discovery = SemanticDiscovery(engine, gateway, InvestigationBudget(budget, 2))
+                try:
+                    direct_nodes = discovery.discover(set(baseline['physical_id_set']))
+                    prediction = merge_direct(prediction, direct_nodes, index_ids)
+                    checkpoint(prediction)
+                except Exception as error:
+                    print(f'[semantic] error={type(error).__name__}', file=sys.stderr)
+                print('[semantic] ' + json.dumps(discovery.stats, sort_keys=True), file=sys.stderr)
             all_clusters = cluster_alerts(alerts, max_clusters=4)
             strong_clusters = [c for c in all_clusters if any(a.row.log_id in strong_ids for a in c)]
             selected_clusters = (strong_clusters + [c for c in all_clusters if c not in strong_clusters and c[0].score >= 6])[:4]
@@ -71,6 +84,8 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
                     break
                 task_budget = InvestigationBudget(budget, len(tasks) - task_number)
                 agent = APTHunterAgent(engine, gateway, task_budget)
+                if os.environ.get('AGENT_TRACK', 'A').upper() == 'B':
+                    agent.max_steps = 3
                 agent.provenance = provenance
                 try:
                     if task.kind == 'causal_chain':
@@ -91,7 +106,7 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
                         )
                     except (TimeoutError, ValueError):
                         break
-                    prediction = updated
+                    prediction = merge_direct(updated, direct_nodes, index_ids)
                     checkpoint(prediction)
             if (os.environ.get('AGENT_TACTIC_REVIEW', '0').strip().lower() in {'1', 'true', 'yes'}
                     and nodes and set(prediction['physical_id_set']) - set(baseline['physical_id_set'])):

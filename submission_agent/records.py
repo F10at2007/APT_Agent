@@ -25,7 +25,7 @@ XML_ACTIONS = {
                "14":"registry", "19":"wmi", "20":"wmi", "21":"wmi", "22":"dns", "25":"inject"},
     "security": {"4624":"login", "4625":"login_failed", "4688":"create","4689":"terminate",
                  "4697":"service", "4698":"task", "4702":"task", "5140":"share","5145":"share",
-                 "1102":"clear_log", "7045":"service"},
+                 "1102":"clear_log", "7045":"service", "4103":"command", "4104":"command"},
 }
 ECAR_ACTIONS = {
     ("PROCESS", "CREATE"):"create", ("PROCESS", "START"):"create",
@@ -195,6 +195,8 @@ def xml_records(path):
                 if system is not None:
                     for item in system:
                         tag = local_tag(item.tag)
+                        if tag == 'Execution':
+                            data['System.Execution.ProcessID'] = item.get('ProcessID', '')
                         data["System." + tag] = (
                             item.get("SystemTime") or item.get("Name") or item.text or ""
                         )
@@ -275,7 +277,7 @@ def windows(row, data):
     row.object_type = "WINDOWS_EVENT"
     row.process_guid = norm(first(data, "ProcessGuid", "ProcessGUID", "SourceProcessGuid"))
     row.actor_id = norm(first(data, "ParentProcessGuid", "ParentProcessGUID"))
-    row.pid = number(first(data, "NewProcessId", "ProcessId", "ProcessID", "SourceProcessId"))
+    row.pid = number(first(data, "NewProcessId", "ProcessId", "ProcessID", "SourceProcessId", "System.Execution.ProcessID"))
     row.ppid = number(first(data, "ParentProcessId", "CreatorProcessId", "ProcessId")
                       if row.event_id == "4688" else first(data, "ParentProcessId"))
     row.logon_id = number(first(data, "TargetLogonId", "LogonId", "SubjectLogonId"))
@@ -283,7 +285,8 @@ def windows(row, data):
     row.user = str(first(data, "TargetUserName", "User", "SubjectUserName"))
     row.image = str(first(data, "Image", "NewProcessName", "ProcessName", "Application", "SourceImage"))
     row.parent = str(first(data, "ParentImage", "ParentProcessName"))
-    row.command = str(first(data, "CommandLine", "ProcessCommandLine", "ServiceFileName", "ImagePath", "TaskContent"))
+    row.command = str(first(data, "CommandLine", "ProcessCommandLine", "ServiceFileName", "ImagePath", "TaskContent",
+                            "ScriptBlockText", "Payload"))
     row.target = str(first(data, "TargetFilename", "ImageLoaded", "TargetObject", "TargetImage",
                            "RelativeTargetName", "ShareName", "QueryName", "Destination", "Consumer"))
     row.src_ip = address(first(data, "SourceIp", "SourceAddress", "IpAddress", "ClientAddress"))
