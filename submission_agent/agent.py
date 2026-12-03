@@ -860,7 +860,7 @@ class APTHunterAgent:
             with self._request_window(min(65 if options[0] is wire else 42,
                                           self.budget.remaining_time(True))):
                 answer = self.gateway.complete(messages, [], self.budget, tier="verdict", json_mode=True,
-                    stage=stage, model_hint=model_hint, output_tokens=3072, exclude_models=exclude)
+                    stage=stage, model_hint=model_hint, exclude_models=exclude)
             if answer:
                 index, reply = answer
                 return read_short_verdict(reply.get("content"), body, mapping, hints), route[index].name

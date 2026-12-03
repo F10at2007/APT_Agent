@@ -150,7 +150,9 @@ class V10RegressionTests(TestCase):
             budget = BudgetPool(cap=19, scene_count=21, spent=spent).allocate(21)
             gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4","deepseek-v4.1-flash"]'))
             self.assertEqual([(m.name, m.effort) for m in gateway.routes["verdict"]],
-                             [("glm-5.3", "low"), ("hy4", "none"), ("deepseek-v4.1-flash", "none")])
+                             [("glm-5.3", "low"), ("hy4", "low"), ("deepseek-v4.1-flash", "low")])
+            self.assertEqual([(m.name, m.effort) for m in gateway.routes["tactics"]],
+                             [("hy4", "none"), ("deepseek-v4.1-flash", "none")])
             agent = APTHunterAgent(None, gateway, budget)
             simultaneous = Barrier(2, timeout=3)
 
@@ -163,6 +165,12 @@ class V10RegressionTests(TestCase):
                     patch.object(gateway, "complete", side_effect=send) as complete:
                 agent._decide({"candidate_nodes": [], "records": {}}, {}, False)
                 self.assertEqual(complete.call_count, expected)
+                self.assertTrue(all("output_tokens" not in call.kwargs for call in complete.call_args_list))
+
+        with patch.dict(os.environ, {"ALLOW_CUSTOM_MODEL": "1", "AGENT_CUSTOM_MODEL_NONTHINKING": "1"}):
+            custom = Gateway("http://localhost", "test", parse_models("custom-model"))
+        self.assertEqual(custom.routes["verdict"][0].effort, "low")
+        self.assertEqual(custom.routes["tactics"][0].effort, "none")
 
     def test_tactics_require_confirmed_primary_or_two_secondary_nodes(self):
         rows = [row(f"id-{i}", "ecar", ts=i, action="command") for i in range(6)]
@@ -219,7 +227,7 @@ class V10RegressionTests(TestCase):
 
     def test_novel_sessions_need_independent_host_or_session_evidence(self):
         normal = [
-            row("normal-a", "ecar", ts=10, action="create", image="/usr/bin/app-a",
+            row("normal-a", "ecar", ts=10, action="create", image="/tmp/app-a",
                 session_id="normal", user="operator"),
             row("normal-b", "ecar", ts=11, action="create", image="/usr/bin/app-b",
                 session_id="normal", user="operator"),
@@ -234,13 +242,48 @@ class V10RegressionTests(TestCase):
                        canonical_host="sensor.lab")
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(record) for record in [*normal, *unusual, flow, tls, cert]])
-            graph = ProvenanceGraph(engine, [])
+            writable_alert = evaluate(normal[0], 1, 1)
+            self.assertEqual(writable_alert.score, 6)
+            graph = ProvenanceGraph(engine, [writable_alert])
             self.assertEqual(list(novel_groups(graph).values()), [{r.log_id for r in unusual}])
             self.assertEqual(resolve(graph, [self.node("normal-a")], set(), fallback=True), [])
-            graph.alerts[cert.log_id] = Alert(cert, 6, (), ())
+            graph.alerts[cert.log_id] = Alert(cert, 8, (), ())
             self.assertIn({"normal-a", "normal-b"}, novel_groups(graph).values())
             result = resolve(graph, [self.node("normal-a")], set(), fallback=True)
             self.assertEqual([i for node in result for i in node.supporting_log_ids], ["normal-a"])
+
+    def test_single_remote_management_command_cannot_seed_independent_host(self):
+        remote = row("admin", "ecar", ts=10, action="command",
+                     command="Invoke-Command -ComputerName example.test")
+        anchor = replace(row("confirmed", "ecar", ts=11, action="create", image="/usr/bin/example"),
+                         canonical_host="incident.test")
+        alert = evaluate(remote, 1, 1)
+        self.assertEqual((alert.score, alert.tactics), (7, ("TA0008",)))
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in (remote, anchor)])
+            graph = ProvenanceGraph(engine, [alert])
+            result = resolve(graph, [self.node("admin"), self.node("confirmed")], {"confirmed"}, agreed={"admin"})
+        self.assertEqual([i for node in result for i in node.supporting_log_ids], ["confirmed"])
+
+    def test_cross_process_load_adds_writer_and_loader_lifecycles(self):
+        artifact = "/opt/work/example.dll"
+        writer = row("writer", "ecar", ts=1, action="create", pid="10", image="/opt/work/writer")
+        loader = row("loader", "ecar", ts=2, action="create", pid="20", image="/opt/work/loader")
+        write = replace(writer, log_id="write", ts=3, action="file_write", target=artifact)
+        load = replace(loader, log_id="load", ts=4, action="module", target=artifact)
+        stop = replace(loader, log_id="stop", ts=5, action="terminate")
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in (writer, loader, write, load, stop)])
+            graph = ProvenanceGraph(engine, [])
+            self.assertIn(("write", "load", "cross_pid_write_load"), graph._edge_set)
+            for anchor in ("write", "load"):
+                result = resolve(graph, [self.node(anchor)], set())
+                self.assertEqual({i for node in result for i in node.supporting_log_ids},
+                                 {"write", "load", "writer", "loader", "stop"})
+            graph.rows["writer"] = replace(writer, parent="/usr/bin/dpkg")
+            result = resolve(graph, [self.node("load")], set())
+            self.assertEqual({i for node in result for i in node.supporting_log_ids},
+                             {"write", "load", "loader", "stop"})
 
     def test_fallback_labels_tactics_only_with_live_gateway_time_and_budget(self):
         process = row("primary", "ecar", ts=10, action="create", image="/opt/program")
@@ -922,7 +965,8 @@ class BudgetTests(TestCase):
                      patch.dict(os.environ, {"DATA_PATH":str(root / "data"), "ANSWER_PATH":str(root / "answer"),
                                              "OPENAI_BASE_URL":f"http://127.0.0.1:{server.server_port}/v1",
                                              "OPENAI_API_KEY":"test-only", "OPENAI_MODEL":'["deepseek-v4.1-flash","glm-5.3"]',
-                                             "AGENT_TIME_SECONDS":"120", "AGENT_BUDGET_CNY":"3", "AGENT_VERIFIER_VOTES":"2"}):
+                                             "AGENT_TIME_SECONDS":"120", "AGENT_BUDGET_CNY":"3", "AGENT_VERIFIER_VOTES":"2",
+                                             "AGENT_VERIFIER_OUTPUT_TOKENS":"8192"}):
                     stderr = StringIO()
                     with redirect_stderr(stderr):
                         self.assertEqual(main(), 0)
@@ -958,9 +1002,10 @@ class BudgetTests(TestCase):
         self.assertIn("Label the observed behavior", requests[5][1]["messages"][0]["content"])
         for turn, (route, body) in enumerate(requests):
             self.assertEqual(route, "/v1/chat/completions")
-            effort = "none" if turn >= 3 and body["model"] == "deepseek-v4.1-flash" else "low"
+            effort = "none" if turn == 5 else "low"
             self.assertEqual(body["reasoning_effort"], effort)
             self.assertNotIn("thinking", body)
+        self.assertEqual([body["max_tokens"] for _, body in requests[3:]], [8192, 8192, 3072])
 
     def test_runner_processes_scenarios_concurrently_before_marking_done(self):
         gate = Barrier(2, timeout=5)

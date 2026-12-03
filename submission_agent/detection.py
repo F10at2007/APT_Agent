@@ -139,7 +139,7 @@ def evaluate(row, count, target_count):
                          and not PERSISTENCE.search(path(CRON_DISPATCH.sub("", command))))):
             add(6, "TA0003", "startup or account configuration modification")
         if row.command and (LATERAL.search(command) or REMOTE_ADMIN.search(command)):
-            add(7, "TA0008", "remote execution command")
+            add(6, "TA0008", "remote execution command")
         if DISCOVERY.search(command):
             add(3, "TA0007", "host or account discovery")
         if row.command and COLLECTION.search(command):

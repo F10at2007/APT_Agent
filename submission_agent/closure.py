@@ -10,9 +10,11 @@ from .detection import WEB_ATTACK, basename, path
 from .log_engine import INVALID_LOGON_IDS, ROUTINE_DEV_BINS, SYSTEM_ACCOUNTS, session_bootstrap
 from .prediction import EvidenceNode
 from .provenance import STRONG_EDGES
+from .signals import PACKAGE_CHILD
 
 
 ARTIFACT_EDGES = STRONG_EDGES | {"command_file_ref"}
+HOST_PROCESS_EDGES = {"cross_pid_write_load", "writable_sideload"}
 LINKS = ARTIFACT_EDGES | {"process", "effect", "termination", "session", "lateral"}
 LOGIN = {"login", "session_open"}
 ARGUMENT = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""")
@@ -36,10 +38,10 @@ def novel_groups(graph, strong_ids=frozenset()):
             groups[key].add(log_id)
 
     corroborated_ids = set(strong_ids)
-    corroborated_ids.update(i for a, b, kind in graph._edge_set if kind in STRONG_EDGES for i in (a, b))
+    corroborated_ids.update(i for a, b, kind in graph._edge_set if kind in ARTIFACT_EDGES for i in (a, b))
     network = []
     for i, alert in graph.alerts.items():
-        if alert.score >= 6:
+        if alert.score >= 8:
             corroborated_ids.add(i)
             if i in graph.rows and alert.row.action in NETWORK_ACTIONS:
                 network.append(i)
@@ -191,6 +193,19 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
             if kind in ARTIFACT_EDGES:
                 alert = graph.alerts.get(other)
                 append([other], alert.tactics if alert else node.tactic_ids[:1])
+            if kind in HOST_PROCESS_EDGES:
+                for endpoint in (row, rows[other]):
+                    if endpoint.action not in {"module", "file_write"}:
+                        continue
+                    tactics = node.tactic_ids[:1] or ["TA0005" if endpoint.action == "module" else "TA0002"]
+                    for a, b, relation in graph.edges.get(endpoint.log_id, ()):
+                        if relation != "effect" or b != endpoint.log_id:
+                            continue
+                        parent = rows[a]
+                        if parent.action == "create" and not any(
+                            PACKAGE_CHILD.fullmatch(basename(image)) for image in (parent.image, parent.parent)
+                        ):
+                            append([a], tactics)
         if graph.session_keys.get(row.log_id) in active_novel:
             for key in session_keys(row):
                 for entry in entries[key]:

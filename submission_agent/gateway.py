@@ -244,14 +244,13 @@ class Gateway:
         ]}
         no_thinking = {"hy4", "deepseek-v4.1-flash"}
         official = {model.name for model in MODELS}
-        self.routes["verdict"] = [
+        self.routes["verdict"] = self.routes["strong"]
+        tactics = [
             replace(model, effort="none") if model.name in no_thinking or
             (model.name not in official and "none" in model.supported_efforts) else model
             for model in self.routes["strong"]
         ]
-        self.routes["tactics"] = [model for model in self.routes["verdict"] if model.name in no_thinking]
-        if not self.routes["tactics"]:
-            self.routes["tactics"] = self.routes["verdict"]
+        self.routes["tactics"] = [model for model in tactics if model.name in no_thinking] or tactics
         self.verifier_output_tokens = max(VERIFIER_OUTPUT_TOKENS, int(env_float(
             "AGENT_VERIFIER_OUTPUT_TOKENS", VERIFIER_OUTPUT_TOKENS, 16384)))
         self.send = send or self._send
@@ -468,8 +467,10 @@ class Gateway:
                     self._semaphore.release()
                 budget.count(stats, "failed_requests")
                 if truncated and tier == "verdict" and indices:
-                    indices.sort(key=lambda i: route[i].effort != "none")
-                    break
+                    indices.sort(key=lambda i: "none" not in route[i].supported_efforts)
+                    if "none" in route[indices[0]].supported_efforts or "none" not in model.supported_efforts:
+                        effort = "none"
+                        break
                 if single_attempt or not retry or attempt >= len(RETRY_DELAYS):
                     break
                 delay = retry_delay(headers, attempt, self.jitter) if backoff else 0
