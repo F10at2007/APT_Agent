@@ -1055,10 +1055,14 @@ class APTHunterAgent:
                 packet, shown = self._verification_packet(strong, batches, seen)
                 reduced, reduced_shown = shrink_verifier(packet, shown)
                 verdict = None
-                for attempt in range(min(2, len(self.gateway.routes["strong"]))):
+                route_size = len(self.gateway.routes["strong"])
+                calls_before = self.budget.counters.calls
+                for attempt in range(2 if route_size else 0):
                     if not self.budget.remaining_time(True):
                         break
                     if attempt:
+                        if route_size == 1 and self.budget.counters.calls - calls_before != 1:
+                            break
                         packet, shown = reduced, reduced_shown
                     before = self.budget.counters.truncated
                     try:
@@ -1072,7 +1076,7 @@ class APTHunterAgent:
                                     {"role": "system", "content": VERIFIER},
                                     {"role": "user", "content": render(reduced)},
                                 ] if not attempt else None,
-                                model_hint=min(1, len(self.gateway.routes["strong"]) - 1) if attempt else None)
+                                model_hint=min(1, route_size - 1) if attempt else None)
                         if self.budget.counters.truncated > before:
                             packet, shown = reduced, reduced_shown
                         verdict = read_verdict(answer[1].get("content"),packet,shown) if answer else None

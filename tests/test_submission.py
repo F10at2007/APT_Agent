@@ -1609,6 +1609,33 @@ class GateOneRegressionTests(TestCase):
         self.assertEqual([hint for _,hint in calls],[None,1])
         self.assertLessEqual(calls[1][0],.6*calls[0][0])
 
+    def test_single_route_verifier_timeout_retries_compact_body(self):
+        from submission_agent.agent import Lead
+        evidence = row('anchor', 'ecar', ts=10, action='create', image='/opt/app')
+        alert = Alert(evidence, 5, (), ())
+        now = [0.0]
+        lengths = []
+
+        def send(body, seconds):
+            lengths.append(len(body['messages'][1]['content'].encode()))
+            if len(lengths) == 1:
+                now[0] += seconds
+                raise TimeoutError()
+            return {'choices': [{'message': {'content': '{"add":[]}'}}],
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 2}}
+
+        gateway = Gateway('http://localhost', 'test', parse_models('hy4'), send=send, sleep=lambda _: None)
+        agent = APTHunterAgent(None, gateway, BudgetPool(clock=lambda: now[0]).allocate(1))
+        packet = {'records': {}, 'candidate_nodes': [], 'confirmed_anchors': [],
+                  'rare_sessions': [{'rows': ['anchor'], 'detail': 'long context ' * 100} for _ in range(4)]}
+        with patch.object(agent, '_triage', return_value=[Lead('test', [alert], 'inspect')]), \
+             patch.object(agent, 'investigate', return_value=([], {})), \
+             patch.object(agent, '_verification_packet', return_value=(packet, {'anchor': evidence})):
+            self.assertEqual(agent.run([alert], []), [])
+        self.assertTrue(agent.verifier_succeeded)
+        self.assertEqual(len(lengths), 2)
+        self.assertLessEqual(lengths[1], .6 * lengths[0])
+
     def test_synthetic_prototypes_use_loopback_and_preserve_id_boundaries(self):
         from submission_agent.provenance import ProvenanceGraph
         cases = {
