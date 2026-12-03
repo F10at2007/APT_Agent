@@ -2,6 +2,7 @@
 from collections import defaultdict
 
 from .detection import path
+from .log_engine import INVALID_LOGON_IDS
 
 PROCESS_ACTIONS = frozenset(("create", "terminate", "module", "file_write"))
 NETWORK_ACTIONS = frozenset(("flow", "conn", "ssl", "dns", "http", "files", "x509", "smtp", "ocsp", "pe"))
@@ -61,6 +62,12 @@ def same_action(first, second):
         return skew <= 5 and flow_key(first) is not None and flow_key(first) == flow_key(second)
     if skew > 5 or not shared_value(first.canonical_host, second.canonical_host):
         return False
+    if {first.action, second.action} == {"login", "session_open"}:
+        login, opened = (first, second) if first.action == "login" else (second, first)
+        return (login.source_type == "ecar" and opened.source_type == "syslog"
+                and login.session_id not in INVALID_LOGON_IDS
+                and shared_value(login.session_id, opened.session_id)
+                and shared_value(account(login.user), account(opened.user)))
     if first.action != second.action:
         return False
     if first.action == "login":
@@ -86,8 +93,8 @@ def lookup(engine, anchor):
     if anchor.action in PROCESS_ACTIONS and anchor.pid:
         conditions.append("canonical_host = ? AND action = ? AND pid = ?")
         values.extend([anchor.canonical_host, anchor.action, anchor.pid])
-    elif anchor.action == "login":
-        conditions.append("canonical_host = ? AND action = 'login'")
+    elif anchor.action in {"login", "session_open"}:
+        conditions.append("canonical_host = ? AND action IN ('login', 'session_open')")
         values.append(anchor.canonical_host)
     elif anchor.action in NETWORK_ACTIONS:
         if flow := flow_key(anchor):
@@ -124,8 +131,12 @@ def lookup(engine, anchor):
     compatible = defaultdict(list)
     for row in rows:
         if same_action(anchor, row):
-            compatible[row.source_type].append(row)
+            compatible[mirror_group(anchor, row)].append(row)
     return [rows[0] for rows in compatible.values() if len(rows) == 1]
+
+
+def mirror_group(anchor, row):
+    return row.source_type, row.action if anchor.action in {"login", "session_open"} else ""
 
 
 def expand(engine, anchor):
@@ -133,12 +144,12 @@ def expand(engine, anchor):
     matches = lookup(engine, anchor)
     by_source = defaultdict(dict)
     for row in matches:
-        by_source[row.source_type][row.log_id] = row
+        by_source[mirror_group(anchor, row)][row.log_id] = row
     bridges = [row for row in matches if row.source_type == "zeek_conn" and row.network_uid]
     if len(bridges) == 1 and anchor.source_type != "zeek_conn":
         for row in lookup(engine, bridges[0]):
             if row.source_type.startswith("zeek_") and row.source_type != anchor.source_type:
-                by_source[row.source_type][row.log_id] = row
+                by_source[mirror_group(anchor, row)][row.log_id] = row
     return [next(iter(rows.values())) for rows in by_source.values() if len(rows) == 1]
 
 

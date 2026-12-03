@@ -78,6 +78,13 @@ def external(value):
         return False
 
 
+CRON_DISPATCH = re.compile(
+    r"(?:^|[\s;(])(?:[\w./-]*/)?(?:run-parts\b[^;|&]*\s/etc/cron\.(?:hourly|daily|weekly|monthly)(?=[\s;)&|]|$)"
+    r"|anacron(?:\s+-[a-z]+)*(?=[\s;)&|]|$))", re.I,
+)
+COMMAND_WRITE = re.compile(r"[<>]|\b(?:tee|cp|mv|echo|sed|chmod|crontab)\b", re.I)
+
+
 def evaluate(row, count, target_count):
     score, tactics, reasons = 0, [], []
 
@@ -99,7 +106,9 @@ def evaluate(row, count, target_count):
             add(6, "TA0006", "credential material access")
         if row.command and EVASION.search(command):
             add(9, "TA0005", "log removal or security settings change")
-        if row.command and PERSISTENCE.search(path(command)):
+        if (row.command and PERSISTENCE.search(path(command))
+                and not (CRON_DISPATCH.search(command) and not COMMAND_WRITE.search(command)
+                         and not PERSISTENCE.search(path(CRON_DISPATCH.sub("", command))))):
             add(6, "TA0003", "startup or account configuration modification")
         if row.command and LATERAL.search(command):
             add(7, "TA0008", "remote execution command")
@@ -178,7 +187,8 @@ def detect(engine, deadline_check):
         "'file_write','module','wmi','inject','clear_log','access_process','http','dns','flow','conn',"
         "'ssl','x509','files','share','login'"
     )
-    result = engine.db.execute(f"""
+    candidates = defaultdict(list)
+    with engine.query(f"""
         SELECT {DETECTION_COLUMNS},
             count(*) OVER (PARTITION BY canonical_host, source_type, action,
                            lower(image), lower(parent), lower(command), lower(target)) AS frequency,
@@ -187,15 +197,14 @@ def detect(engine, deadline_check):
                            CASE WHEN action IN ('http','dns','files','x509','share') THEN lower(target)
                                 WHEN action = 'login' THEN lower("user") ELSE '' END) AS target_frequency
         FROM logs WHERE action IN ({behaviors})
-    """)
-    candidates = defaultdict(list)
-    while batch := result.fetchmany(4096):
-        deadline_check()
-        for *record, count, target_count in batch:
-            row = LogRecord(*record)
-            alert = evaluate(row, count, target_count)
-            if alert.score >= 4:
-                candidates[(row.canonical_host, row.action)].append(alert)
+    """) as result:
+        while batch := result.fetchmany(4096):
+            deadline_check()
+            for *record, count, target_count in batch:
+                row = LogRecord(*record)
+                alert = evaluate(row, count, target_count)
+                if alert.score >= 4:
+                    candidates[(row.canonical_host, row.action)].append(alert)
     alerts = []
     for group in candidates.values():
         group.sort(key=lambda alert: (-alert.score, alert.row.ts or 0, alert.row.log_id))
@@ -213,7 +222,7 @@ def detect(engine, deadline_check):
 def aggregate_network_signals(engine, deadline_check):
     """Probe sequences and failed-then-successful authentication are review signals."""
     deadline_check()
-    result = engine.db.execute("""
+    result = engine.fetch_all("""
         SELECT min(log_id) AS log_id FROM logs
         WHERE source_type = 'zeek_conn' AND detail IN ('S0','REJ','RSTOS0')
           AND src_ip <> '' AND dst_ip <> '' AND ts IS NOT NULL
@@ -221,10 +230,10 @@ def aggregate_network_signals(engine, deadline_check):
         HAVING count(DISTINCT dst_port) >= 12
         ORDER BY count(DISTINCT dst_port) DESC, log_id
         LIMIT 16
-    """).fetchall()
+    """)
     scan_ids = [row[0] for row in result]
     deadline_check()
-    result = engine.db.execute("""
+    result = engine.fetch_all("""
         WITH failures AS (
             SELECT canonical_host, src_ip, lower("user") AS account, floor(ts / 300) AS bucket
             FROM logs
@@ -240,7 +249,7 @@ def aggregate_network_signals(engine, deadline_check):
         WHERE success.action = 'login'
         ORDER BY success.log_id
         LIMIT 16
-    """).fetchall()
+    """)
     login_ids = [row[0] for row in result]
     return [
         *(Alert(row, 6, ("TA0007",), ("burst of rejected connections to distinct ports",))

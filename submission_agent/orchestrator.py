@@ -46,7 +46,7 @@ def keys(row):
             yield ("file", value), 600
 
 
-def cluster_alerts(alerts, max_clusters=2):
+def cluster_alerts(alerts, max_clusters=2, *, strong_ids=frozenset(), diversify=False):
     active = sorted(alerts, key=lambda alert: (alert.row.ts or 0, alert.row.log_id))
     sets = _DisjointSets(len(active))
     latest = {}
@@ -65,12 +65,17 @@ def cluster_alerts(alerts, max_clusters=2):
     def priority(cluster):
         sources = {alert.row.source_type for alert in cluster}
         behaviors = {alert.row.action for alert in cluster}
-        return max(alert.score for alert in cluster) + min(4, len(sources)) + min(3, len(behaviors))
+        return (any(alert.row.log_id in strong_ids for alert in cluster),
+                max(alert.score for alert in cluster) + min(4, len(sources)) + min(3, len(behaviors)))
 
     result = []
+    deferred = []
+    covered = set()
     for cluster in sorted(grouped.values(), key=priority, reverse=True):
-        ranked = sorted(cluster, key=lambda alert: (-alert.score, alert.row.log_id))
-        if ranked[0].score < 5:
+        ranked = sorted(cluster, key=lambda alert: (alert.row.log_id not in strong_ids, -alert.score,
+                                                    alert.row.log_id))
+        confirmed = ranked[0].row.log_id in strong_ids
+        if not confirmed and ranked[0].score < 5:
             continue
         chosen = {}
         for alert in ranked:
@@ -78,7 +83,13 @@ def cluster_alerts(alerts, max_clusters=2):
             signature = (row.canonical_host, row.action, row.command or row.target or row.image,
                          row.network_uid or row.dst_ip)
             chosen.setdefault(signature, alert)
-        result.append(list(chosen.values())[:10])
+        anchors = list(chosen.values())[:10]
+        hosts = {alert.row.canonical_host for alert in anchors}
+        if diversify and (hosts <= covered or (not confirmed and ranked[0].score < 7)):
+            deferred.append(anchors)
+            continue
+        result.append(anchors)
+        covered.update(hosts)
         if len(result) == max_clusters:
             break
-    return result
+    return (result + deferred)[:max_clusters]

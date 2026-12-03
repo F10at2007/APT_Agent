@@ -1,9 +1,10 @@
 """Contest model pricing, deadline allocation and bounded gateway retries."""
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
+import threading
 import time
 
 import httpx
@@ -23,16 +24,24 @@ class Model:
 
 ALL_EFFORTS = ("none", "low", "medium", "high", "max")
 MODELS = (
-    Model("hy4-flash", 0.5, 2, "low", ALL_EFFORTS),
+    Model("deepseek-v4.1-flash", 2, 8, "low", ALL_EFFORTS),
     Model("glm-5.3-flash", 0.8, 2.8, "low", ALL_EFFORTS[1:]),
-    Model("deepseek-v4.1-flash", 2, 8, "none", ALL_EFFORTS),
+    Model("hy4-flash", 0.5, 2, "low", ALL_EFFORTS),
     Model("hy4", 6, 18, "low", ALL_EFFORTS),
     Model("glm-5.3", 8, 28, "low", ALL_EFFORTS[1:]),
-    Model("deepseek-v4-pro", 9, 27, "none", ALL_EFFORTS),
 )
-OUTPUT_TOKENS = 3000
+STRONG_ROUTE = (
+    ("glm-5.3", "low"), ("hy4", "low"), ("deepseek-v4.1-flash", "low"),
+    ("glm-5.3-flash", "low"), ("hy4-flash", "low"),
+)
+OUTPUT_TOKENS = 4096
+TRIAGE_OUTPUT_TOKENS = 4096
+VERIFIER_OUTPUT_TOKENS = 8192
 ATTEMPTS_PER_MODEL = 2
-MAX_REQUEST_SECONDS = 45
+MAX_REQUEST_SECONDS = 60
+STRONG_REQUEST_SECONDS = 90
+VERIFIER_SECONDS = 90
+VERIFIER_PROMPT_TOKENS = 20000
 TRANSIENT = {408, 429}
 
 
@@ -50,7 +59,7 @@ def parse_models(raw):
         return matched
     if os.environ.get("ALLOW_CUSTOM_MODEL", "").strip().lower() in {"1", "true", "yes"}:
         custom = []
-        for item in dict.fromkeys(names):
+        for item in dict.fromkeys(item for item in names if isinstance(item, str)):
             if isinstance(item, str) and item.strip():
                 custom.append(Model(item.strip(), 2.0, 8.0, "low", ALL_EFFORTS[1:]))
         return custom
@@ -74,6 +83,8 @@ class Counters:
     estimated_prompt: int = 0
     estimated_completion: int = 0
     failed_requests: int = 0
+    timeouts: int = 0
+    truncated: int = 0
     calls: int = 0
 
 
@@ -83,18 +94,24 @@ class BudgetPool:
     seconds: float = 3300
     clock: object = time.monotonic
     spent: float = 0.0
+    in_flight: float = field(default=0.0, init=False)
     deadline: float = field(init=False)
+    lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self):
         self.deadline = self.clock() + self.seconds
 
-    def allocate(self, remaining):
-        now = self.clock()
-        share = max(0, self.deadline - now) / remaining
-        return SceneBudget(
-            self, max(0, self.cap - self.spent) / remaining,
-            now + share, now + max(0, share - min(8, share * .10)),
-        )
+    def allocate(self, remaining, concurrency=1):
+        with self.lock:
+            now = self.clock()
+            avail_time = max(0, self.deadline - now)
+            share = min(360, avail_time * min(1, max(1, concurrency) / max(1, remaining)))
+            avail_cap = max(0, self.cap - self.spent)
+            scene_cap = min(avail_cap, avail_cap / max(1, remaining) * 1.5)
+            return SceneBudget(
+                self, scene_cap,
+                now + share, now + max(0, share - min(8, share * .10)),
+            )
 
 
 @dataclass
@@ -105,28 +122,72 @@ class SceneBudget:
     model_deadline: float
     spent: float = 0
     counters: Counters = field(default_factory=Counters)
+    stages: dict[str, Counters] = field(default_factory=dict)
+    stage_seconds: dict[str, float] = field(default_factory=dict)
+    stage_errors: dict[str, int] = field(default_factory=dict)
+    verifier_reserve: float = 0
+    _in_flight: float = field(default=0.0, init=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _local: threading.local = field(default_factory=threading.local, init=False, repr=False)
 
-    def remaining_time(self, model=False):
+    @property
+    def request_deadline(self):
+        return getattr(self._local, "request_deadline", None)
+
+    @request_deadline.setter
+    def request_deadline(self, value):
+        self._local.request_deadline = value
+
+    def remaining_time(self, model=False, protect=False):
         end = self.model_deadline if model else self.deadline
+        if protect:
+            end = min(end, self.model_deadline - VERIFIER_SECONDS)
+        if model and self.request_deadline is not None:
+            end = min(end, self.request_deadline)
         return max(0, end - self.pool.clock())
 
     def check(self):
         if not self.remaining_time():
             raise TimeoutError("Scenario time budget expired")
 
-    def admits(self, cost):
-        return cost <= min(self.cap - self.spent, self.pool.cap - self.pool.spent) and self.remaining_time(True) > 1
+    def admits(self, cost, protect=False):
+        with self.pool.lock, self._lock:
+            available = min(self.cap - self.spent - self._in_flight,
+                            self.pool.cap - self.pool.spent - self.pool.in_flight)
+            return (cost + (self.verifier_reserve if protect else 0) <= available
+                    and self.remaining_time(True, protect) > 1)
 
-    def charge(self, model, prompt, completion, measured):
+    def begin_request(self, reserve, protect, stats):
+        with self.pool.lock, self._lock:
+            if not self.admits(reserve, protect):
+                return False
+            self._in_flight += reserve
+            self.pool.in_flight += reserve
+            self.count(stats, "calls")
+            return True
+
+    def end_request(self, reserve):
+        with self.pool.lock, self._lock:
+            self._in_flight = max(0.0, self._in_flight - reserve)
+            self.pool.in_flight = max(0.0, self.pool.in_flight - reserve)
+
+    def count(self, stats, name):
+        with self._lock:
+            for counters in (self.counters, stats):
+                setattr(counters, name, getattr(counters, name) + 1)
+
+    def charge(self, model, prompt, completion, measured, stats):
         cost = model.cost(prompt, completion)
-        self.spent += cost
-        self.pool.spent += cost
-        if measured:
-            self.counters.prompt += prompt
-            self.counters.completion += completion
-        else:
-            self.counters.estimated_prompt += prompt
-            self.counters.estimated_completion += completion
+        with self.pool.lock, self._lock:
+            self.spent += cost
+            self.pool.spent += cost
+            for counters in (self.counters, stats):
+                if measured:
+                    counters.prompt += prompt
+                    counters.completion += completion
+                else:
+                    counters.estimated_prompt += prompt
+                    counters.estimated_completion += completion
 
 
 class Gateway:
@@ -134,9 +195,22 @@ class Gateway:
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         self.key = key
         self.models = models if key and base_url else []
+        by_name = {model.name: model for model in self.models}
+        strong = [replace(by_name[name], effort=effort) for name, effort in STRONG_ROUTE if name in by_name]
+        self.routes = {"fast": self.models, "strong": strong or [
+            replace(model, effort="low") if model.effort != "low" and "low" in model.supported_efforts else model
+            for model in self.models
+        ]}
         self.send = send or self._send
         self.sleep = sleep
-        self.preferred = 0
+
+    def reserve_verifier(self, budget):
+        route = self.routes["strong"]
+        if route:
+            with budget._lock:
+                budget.verifier_reserve = max(
+                    model.cost(VERIFIER_PROMPT_TOKENS, VERIFIER_OUTPUT_TOKENS) for model in route
+                )
 
     @classmethod
     def from_env(cls):
@@ -162,59 +236,72 @@ class Gateway:
 
         return asyncio.run(bounded())
 
-    def complete(self, messages, tools, budget, model_hint=None, json_mode=False):
-        start = self.preferred if model_hint is None else model_hint
-        for index in range(start, len(self.models)):
-            model = self.models[index]
+    def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None):
+        route = self.routes[tier]
+        start = 0 if model_hint is None else model_hint
+        with budget._lock:
+            stats = budget.stages.setdefault(stage or tier, Counters())
+        protect = stage in {"triage", "explorer"}
+        max_seconds = STRONG_REQUEST_SECONDS if tier == "strong" else MAX_REQUEST_SECONDS
+        max_output = (VERIFIER_OUTPUT_TOKENS if tier == "strong"
+                      else TRIAGE_OUTPUT_TOKENS if stage == "triage" else OUTPUT_TOKENS)
+        for index in range(start, len(route)):
+            model = route[index]
             body = {
                 "model": model.name, "messages": messages,
-                "max_tokens": OUTPUT_TOKENS, "reasoning_effort": model.effort,
+                "max_tokens": max_output, "reasoning_effort": model.effort,
             }
             if tools:
                 body["tools"] = tools
             elif json_mode:
                 body["response_format"] = {"type": "json_object"}
-            # UTF-8 bytes bound normal text tokenizers; halve for JSON/ASCII overhead.
             reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-            reserve = model.cost(reserved_prompt, OUTPUT_TOKENS)
+            reserve = model.cost(reserved_prompt, max_output)
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
-                if not budget.admits(reserve):
+                if not budget.begin_request(reserve, protect, stats):
                     break
-                budget.counters.calls += 1
                 try:
-                    response = self.send(body, min(MAX_REQUEST_SECONDS, budget.remaining_time(True)))
+                    response = self.send(body.copy(), min(max_seconds, budget.remaining_time(True, protect)))
                 except httpx.HTTPStatusError as error:
                     status = error.response.status_code
                     if "response_format" in body and status in {400, 422}:
                         body.pop("response_format")
-                        budget.counters.failed_requests += 1
+                        budget.count(stats, "failed_requests")
                         continue
+                    if status in {408, 504}:
+                        budget.count(stats, "timeouts")
                     retry = status in TRANSIENT or status >= 500
                     # A gateway timeout/error can occur after the upstream billed the request.
                     if status in {408} or status >= 500:
-                        budget.charge(model, reserved_prompt, OUTPUT_TOKENS, False)
-                except (httpx.RequestError, TimeoutError, ValueError):
+                        budget.charge(model, reserved_prompt, max_output, False, stats)
+                except (httpx.RequestError, TimeoutError, ValueError) as error:
+                    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                        budget.count(stats, "timeouts")
                     retry = True
-                    budget.charge(model, reserved_prompt, OUTPUT_TOKENS, False)
+                    budget.charge(model, reserved_prompt, max_output, False, stats)
                 else:
                     usage = response.get("usage") if isinstance(response, dict) else None
                     prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
                     completion = usage.get("completion_tokens") if isinstance(usage, dict) else None
                     measured = all(type(value) is int and value >= 0 for value in (prompt, completion))
                     budget.charge(model, prompt if measured else reserved_prompt,
-                                  completion if measured else OUTPUT_TOKENS, measured)
+                                  completion if measured else max_output, measured, stats)
                     choices = response.get("choices") if isinstance(response, dict) else None
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                         choice = choices[0]
-                        if choice.get("finish_reason") != "length" and isinstance(choice.get("message"), dict):
-                            self.preferred = index
+                        if choice.get("finish_reason") == "length":
+                            budget.count(stats, "truncated")
+                            body["reasoning_effort"] = "none" if "none" in model.supported_efforts else "low"
+                        elif isinstance(choice.get("message"), dict):
                             return index, choice["message"]
                     retry = True
-                budget.counters.failed_requests += 1
+                finally:
+                    budget.end_request(reserve)
+                budget.count(stats, "failed_requests")
                 delay = 0.5 * 2 ** attempt
                 attempt += 1
-                if not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True) < delay + 1:
+                if not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True, protect) < delay + 1:
                     break
                 self.sleep(delay)
         return None

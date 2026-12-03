@@ -341,7 +341,10 @@ def syslog(row, text, year_hint):
     ssh = SSH.search(message)
     pam = PAM.search(message)
     cron = CRON.match(message)
-    if ssh:
+    session = re.match(r"New session (\S+) of user (\S+)", message) if program.lower() == "systemd-logind" else None
+    if session:
+        row.action, row.session_id, row.user = "session_open", session[1], session[2].rstrip(".")
+    elif ssh:
         row.action, row.user, row.src_ip, row.src_port = "login", *ssh.groups()
         row.src_ip = address(row.src_ip)
         row.src_port = number(row.src_port)

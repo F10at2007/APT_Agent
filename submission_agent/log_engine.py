@@ -1,13 +1,18 @@
 """Per-scenario DuckDB store with bounded, parameterized evidence queries."""
+from contextlib import contextmanager
 from dataclasses import fields
+import ipaddress
 import json
+import math
 from operator import attrgetter
 from pathlib import Path
 import tempfile
+import threading
+from urllib.parse import urlsplit
 
 import duckdb
 
-from .records import LogRecord, file_records, indexed_records
+from .records import LogRecord, address, file_records, indexed_records, norm
 
 COLUMNS = tuple(member.name for member in fields(LogRecord))
 TYPES = {"ts": "DOUBLE", "linenumber": "BIGINT", "network_links": "VARCHAR[]", "file_links": "VARCHAR[]"}
@@ -49,8 +54,43 @@ EVENT_KEY = """
 """
 SOURCE_ORDER = """
     CASE source_type WHEN 'ecar' THEN 0 WHEN 'sysmon' THEN 1
-         WHEN 'syslog' THEN 2 ELSE 3 END, ts, log_id
+         WHEN 'syslog' THEN 2 WHEN 'zeek_conn' THEN 3 ELSE 4 END, ts, log_id
 """
+NETWORK = "'flow','conn','ssl','http','dns','files'"
+REMOTE = "'login','share','service','task','create'"
+ACCOUNT_SQL = """trim(split_part(list_last(string_split(lower("user"), chr(92))), '@', 1))"""
+SOURCE_PRIORITY = {name: rank for rank, name in enumerate(("ecar", "sysmon", "syslog", "zeek_conn"))}
+SYSTEM_ACCOUNTS = {"", "-", "system", "local system", "local service", "network service",
+                   "anonymous logon", "root", "daemon", "nobody"}
+
+
+def target_endpoint(target):
+    """Extract a literal address or explicit URL/UNC host from recorded targets."""
+    if not target:
+        return "", ""
+    value = target.strip()
+    try:
+        return address(str(ipaddress.ip_address(value.strip("[]")))), ""
+    except ValueError:
+        pass
+    url = value.replace(chr(92), "/") if value.startswith(chr(92) * 2) else value
+    if not (url.startswith("//") or "://" in url):
+        return "", ""
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return "", ""
+    try:
+        return address(str(ipaddress.ip_address(host))), ""
+    except ValueError:
+        return "", norm(host)
+ROUTINE_DEV_BINS = frozenset(
+    "git vim vi nano emacs code npm npx node cargo rustc make cmake pytest pip pip3 docker kubectl "
+    "ls df du ps top date hostname cat head tail grep sed awk find less which man".split()
+)
+SESSION_EXECUTION = "'create','command','privileged_command'"
+SESSION_ENTRY = "'login','session_open'"
+
 SESSION_EVENT_KEY = """
     session_key, account_key, action,
     CASE WHEN action <> 'login' THEN pid END,
@@ -64,10 +104,11 @@ SESSION_EVENT_KEY = """
 class LogEngine:
     def __init__(self, data_dir):
         self.data_dir = data_dir
+        self._db_lock = threading.RLock()
         self.scratch = tempfile.TemporaryDirectory(prefix="datacon-apt-")
         try:
             self.db = duckdb.connect(config={
-                "threads": 2, "memory_limit": "768MB", "temp_directory": self.scratch.name,
+                "threads": 2, "memory_limit": "512MB", "temp_directory": self.scratch.name,
                 "preserve_insertion_order": False,
             })
             self.db.execute(f'CREATE TABLE logs ({STRUCT}, PRIMARY KEY (log_id))')
@@ -86,6 +127,16 @@ class LogEngine:
         finally:
             self.scratch.cleanup()
 
+    @contextmanager
+    def query(self, sql, parameters=None):
+        # DuckDB reuses the connection's result buffer on each execute.
+        with self._db_lock:
+            yield self.db.execute(sql, parameters)
+
+    def fetch_all(self, sql, parameters=None):
+        with self.query(sql, parameters) as result:
+            return result.fetchall()
+
     def load(self, grouped, check_deadline):
         batch = []
         for row in indexed_records(grouped, self.data_dir, check_deadline):
@@ -98,22 +149,197 @@ class LogEngine:
 
     def _insert(self, rows):
         batch = dict(zip(COLUMNS, zip(*rows)))
-        self.db.execute(
+        with self.query(
             f"INSERT INTO logs SELECT {UNNEST} FROM (SELECT from_json(?, ?) AS batch)",
             [json.dumps(batch, ensure_ascii=False, separators=(",", ":")), SCHEMA],
-        )
+        ):
+            pass
 
     def select(self, where, parameters, limit=20, order="ts NULLS LAST, log_id"):
-        result = self.db.execute(
+        result = self.fetch_all(
             f"SELECT {SELECT} FROM logs WHERE {where} ORDER BY {order} LIMIT ?",
             [*parameters, limit],
         )
-        return [LogRecord(*values) for values in result.fetchall()]
+        return [LogRecord(*values) for values in result]
 
     def by_ids(self, ids):
         if not ids:
             return []
         return self.select("log_id IN (SELECT unnest(?::VARCHAR[]))", [list(ids)], len(ids))
+
+    def scene_summary(self, alerts, strong_ids):
+        from .detection import external
+        from .orchestrator import cluster_alerts
+
+        sources = self.fetch_all("""
+            WITH hosts AS (
+                SELECT canonical_host, count(*) AS total FROM logs GROUP BY ALL
+                ORDER BY total DESC, canonical_host LIMIT 96
+            )
+            SELECT canonical_host, total, source_type, count(*)
+            FROM logs JOIN hosts USING (canonical_host)
+            GROUP BY ALL ORDER BY total DESC, canonical_host, source_type
+        """)
+        hosts = {}
+        for host, total, source, count in sources:
+            hosts.setdefault(host, {"host": host, "total": total, "sources": {}})["sources"][source] = count
+
+        host_alerts = {}
+        for alert in alerts:
+            if alert.score >= 5 or alert.row.log_id in strong_ids:
+                host_alerts.setdefault(alert.row.canonical_host, []).append(alert)
+        ranked_hosts = sorted(host_alerts, key=lambda host: (
+            not any(alert.row.log_id in strong_ids for alert in host_alerts[host]),
+            -max(alert.score for alert in host_alerts[host]), host,
+        ))
+        clusters = {}
+        for host in ranked_hosts[:24]:
+            ranked = sorted(host_alerts[host], key=lambda item: (item.row.log_id not in strong_ids, -item.score))
+            groups = cluster_alerts(ranked, max_clusters=3, strong_ids=strong_ids)
+            clusters[host] = [{
+                "score": max(alert.score for alert in group),
+                "strong": any(alert.row.log_id in strong_ids for alert in group),
+                "anchors": [{"log_id": alert.row.log_id, "action": alert.row.action,
+                             "reasons": [reason[:100] for reason in alert.reasons[:2]]}
+                            for alert in group[:2]],
+            } for group in groups]
+
+        peers = self.fetch_all(f"""
+            SELECT dst_ip, dst_port, count(*) AS hits, min(log_id)
+            FROM logs WHERE action IN ({NETWORK}) AND dst_ip <> ''
+                AND NOT regexp_matches(dst_ip, '^(10[.]|127[.]|169[.]254[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.]|f[cde])')
+            GROUP BY ALL ORDER BY hits, dst_ip, dst_port LIMIT 64
+        """)
+        certificates = self.fetch_all("""
+            SELECT target, count(*) AS hits, min(log_id) FROM logs
+            WHERE action = 'x509' AND target <> '' AND lower(target) = lower(detail)
+            GROUP BY target ORDER BY hits, target LIMIT 8
+        """)
+        external_targets = [{"ip": ip, "port": port, "count": count, "log_id": log_id}
+                            for ip, port, count, log_id in peers if external(ip)]
+        external_targets.extend({"self_issued_subject": target[:160], "count": count, "log_id": log_id}
+                                for target, count, log_id in certificates)
+        external_targets.sort(key=lambda item: (item["count"], "ip" in item, item["log_id"]))
+        remote = self.fetch_all("""
+            SELECT canonical_host, src_ip, "user", action, count(*) AS hits, min(log_id), min(ts), max(ts)
+            FROM logs WHERE action IN ('login','share') AND src_ip NOT IN ('','0.0.0.0','::','::1','127.0.0.1')
+                AND src_ip <> dst_ip
+            GROUP BY ALL ORDER BY hits, canonical_host, src_ip, "user", action LIMIT 8
+        """)
+        return {"hosts": list(hosts.values()), "host_alert_clusters": clusters,
+                "external_targets": external_targets[:8],
+                "remote_access": [{"host": host, "src_ip": ip, "user": user[:100], "action": action,
+                                   "count": count, "log_id": log_id, "start_ts": start, "end_ts": end}
+                                  for host, ip, user, action, count, log_id, start, end in remote]}
+
+    def _evidence_rows(self, where, params, limit, *, nearby=None):
+        from .corroboration import same_action
+
+        # Keep the selection bounded while leaving room for rows repeated across sensors.
+        order = "ts NULLS LAST, log_id" if nearby is None else "abs(ts - ?), ts, log_id"
+        rows = self.select(where, params if nearby is None else [*params, nearby], limit * 12, order)
+        accepted = []
+        for row in sorted(rows, key=lambda item: SOURCE_PRIORITY.get(item.source_type, 4)):
+            if any((row.action == prior.action or {row.action, prior.action} == {"flow", "conn"})
+                   and same_action(row, prior) for prior in accepted):
+                continue
+            accepted.append(row)
+        if nearby is not None:
+            accepted.sort(key=lambda row: (abs(row.ts - nearby), row.ts, row.log_id))
+        return sorted(accepted[:limit] if nearby is not None else accepted,
+                      key=lambda row: (row.ts is None, row.ts or 0, row.log_id))[:limit]
+
+    def search_logs(self, *, keyword="", host="", user="", ip="", action="",
+                    start_ts=None, end_ts=None, limit=20):
+        from .corroboration import account
+
+        if (type(limit) is not int or any(not isinstance(value, str) or len(value) > 256
+                for value in (keyword, host, user, ip, action))):
+            raise ValueError("Invalid search filter")
+        clauses, params = [], []
+        for value, predicate, count in (
+            (norm(keyword), ' OR '.join(f'contains(lower("{field}"), ?)'
+                                        for field in ("command", "target", "image", "detail")), 4),
+            (norm(host), "(lower(canonical_host) = ? OR lower(host) = ?)", 2),
+            (account(user), f"{ACCOUNT_SQL} = ?", 1),
+            (address(ip), "(src_ip = ? OR dst_ip = ?)", 2),
+            (norm(action), "action = ?", 1),
+        ):
+            if value:
+                clauses.append(f"({predicate})")
+                params.extend([value] * count)
+        for value, op in ((start_ts, ">="), (end_ts, "<=")):
+            if value is not None:
+                if type(value) not in (float, int) or not math.isfinite(value):
+                    raise ValueError("Invalid search timestamp")
+                clauses.append(f"ts {op} ?")
+                params.append(value)
+        if start_ts is not None and end_ts is not None and start_ts > end_ts:
+            raise ValueError("Invalid search interval")
+        return self._evidence_rows(" AND ".join(clauses) or "TRUE", params, min(20, max(1, limit)))
+
+    def trace_lateral(self, anchor, window=3600, limit=20):
+        from .corroboration import account
+
+        if type(window) is not int or type(limit) is not int:
+            raise ValueError("Invalid lateral trace parameters")
+        if anchor.ts is None:
+            return []
+        window, limit = min(7200, max(1, window)), min(20, max(1, limit))
+        scope = "ts BETWEEN ? AND ? AND log_id <> ?"
+        params = [anchor.ts - window, anchor.ts + window, anchor.log_id]
+        query_params = []
+        terms = []
+        links = sorted(set(filter(None, [anchor.network_uid, *(anchor.network_links or [])])))
+        target_ip, target_host = target_endpoint(anchor.target)
+        ips = sorted(set(filter(None, (anchor.src_ip, anchor.dst_ip, target_ip))))
+        host = anchor.canonical_host
+        endpoint = host and not anchor.source_type.startswith("zeek_")
+        if endpoint and not ips:
+            # Recover peer addresses from the anchor's process or session before widening scope.
+            for key in ("process_guid", "pid", "session_id", "logon_id"):
+                value = getattr(anchor, key)
+                if value and value not in INVALID_LOGON_IDS:
+                    neighbors = self.related(anchor, {"canonical_host": host, key: value}, window, limit=12)
+                    ips.extend(ip for row in neighbors if row.action in {"flow", "login", "share"}
+                               for ip in (row.src_ip, row.dst_ip) if ip)
+            ips = sorted(set(ips))[:16]
+        if links and not ips:
+            linked = self.select(
+                f"{scope} AND (network_uid IN (SELECT unnest(?::VARCHAR[])) OR list_has_any(network_links, ?))",
+                [*params, links, links], limit=12,
+            )
+            ips = sorted({ip for row in linked for ip in (row.src_ip, row.dst_ip) if ip})[:16]
+        if ips:
+            ip_match = "(src_ip IN (SELECT unnest(?::VARCHAR[])) OR dst_ip IN (SELECT unnest(?::VARCHAR[])))"
+            terms.append(f"(action IN ({NETWORK}) AND {ip_match})")
+            query_params.extend((ips, ips))
+            peers = self.fetch_all(f"""
+                SELECT DISTINCT canonical_host FROM logs WHERE {scope} AND canonical_host NOT IN ('', ?)
+                    AND NOT starts_with(source_type, 'zeek_')
+                    AND ((action = 'flow' AND src_ip IN (SELECT unnest(?::VARCHAR[])))
+                         OR (action IN ('login','share','flow') AND dst_ip IN (SELECT unnest(?::VARCHAR[]))))
+                ORDER BY canonical_host LIMIT 24
+            """, [*params, host if endpoint else "", ips, ips])
+            terms.append(f"(action IN ({REMOTE}) AND (canonical_host IN (SELECT unnest(?::VARCHAR[])) "
+                         f"OR (action IN ('login','share') AND {ip_match})))")
+            query_params.extend(([peer[0] for peer in peers], ips, ips))
+        if links:
+            terms.append(f"(action IN ({NETWORK}) AND "
+                         "(network_uid IN (SELECT unnest(?::VARCHAR[])) OR list_has_any(network_links, ?)))")
+            query_params.extend((links, links))
+        if target_host and target_host != host:
+            terms.append(f"(action IN ({REMOTE}) AND (lower(canonical_host) = ? OR lower(host) = ?))")
+            query_params.extend((target_host, target_host))
+        user = account(anchor.user)
+        if user not in SYSTEM_ACCOUNTS and not user.endswith("$"):
+            terms.append(f"""(canonical_host NOT IN ('', ?) AND {ACCOUNT_SQL} = ? AND
+                          action IN ('login','create','command','privileged_command','share','service'))""")
+            query_params.extend((host, user))
+        if not terms:
+            return []
+        return self._evidence_rows(f"{scope} AND ({' OR '.join(terms)})", [*params, *query_params],
+                                   limit, nearby=anchor.ts)
 
     def related(self, anchor, filters, window=120, limit=15):
         joins = []
@@ -234,14 +460,14 @@ class LogEngine:
             where = (f"canonical_host = ? AND ts BETWEEN ? AND ? AND action IN ({TREE_ACTIONS}) "
                      f"AND ({' OR '.join(clauses)})")
             values = [anchor.canonical_host, start, end, *params]
-            rows = self.db.execute(
+            rows = self.fetch_all(
                 f"""SELECT {SELECT} FROM logs WHERE {where}
                     QUALIFY row_number() OVER (
                         PARTITION BY {EVENT_KEY} ORDER BY (log_id <> ?), {SOURCE_ORDER}
                     ) = 1
                     ORDER BY abs(ts - ?), ts, log_id LIMIT ?""",
                 [*values, anchor.log_id, anchor.ts, max(limit * 3, 60)],
-            ).fetchall()
+            )
             for values_row in rows:
                 row = LogRecord(*values_row)
                 collected[row.log_id] = row
@@ -258,14 +484,14 @@ class LogEngine:
 
         if not collected:
             return []
-        rows = self.db.execute(
+        rows = self.fetch_all(
             f"""SELECT {SELECT} FROM logs WHERE log_id IN (SELECT unnest(?::VARCHAR[]))
                 QUALIFY row_number() OVER (
                     PARTITION BY {EVENT_KEY} ORDER BY (log_id <> ?), {SOURCE_ORDER}
                 ) = 1
                 ORDER BY (log_id = ?), (action <> 'create'), abs(ts - ?), ts, log_id LIMIT ?""",
             [list(collected), anchor.log_id, anchor.log_id, anchor.ts, limit],
-        ).fetchall()
+        )
         return sorted(
             (LogRecord(*values) for values in rows if values[0] != anchor.log_id),
             key=lambda row: (row.ts, row.log_id),
@@ -275,7 +501,7 @@ class LogEngine:
         """Fetch rare host-local key actions around an anchor for system/daemon contexts."""
         if not anchor.canonical_host or anchor.ts is None or anchor.source_type.startswith("zeek_"):
             return []
-        rows = self.db.execute(
+        rows = self.fetch_all(
             f"""
             WITH rare AS (
                 SELECT action, lower(image) AS image_key, lower(command) AS command_key
@@ -296,43 +522,58 @@ class LogEngine:
             """,
             [anchor.canonical_host, anchor.canonical_host, anchor.ts - window, anchor.ts + window,
              anchor.log_id, anchor.log_id, anchor.ts, limit],
-        ).fetchall()
+        )
         return [LogRecord(*values) for values in rows]
 
-    def host_rare_sessions(self, anchor, window=7200, max_sessions=3, per_session=10):
-        """Group uncommon host-local actions by user session, ordered by activity and proximity."""
+    def host_rare_sessions(self, anchor, window=7200, max_sessions=3, per_session=12):
+        """Rank interactive sessions using executable rarity across the whole host."""
         if not anchor.canonical_host or anchor.ts is None or anchor.source_type.startswith("zeek_"):
             return []
         invalid = sorted(INVALID_LOGON_IDS)
-        cursor = self.db.execute(
+        rows = self.fetch_all(
             f"""
-            WITH frequency AS (
-                SELECT action, lower(image) AS image_key, lower(command) AS command_key, count(*) AS freq
-                FROM logs WHERE canonical_host = ? AND action IN ({HOST_ACTIVITY_ACTIONS})
-                GROUP BY ALL
-            ),
-            candidates AS (
-                SELECT logs.*,
+            WITH identity AS (
+                SELECT log_id, ts, action, lower(trim(image, '"')) AS image_key,
+                    lower(command) AS command_key, {ACCOUNT_SQL} AS account_key,
                     CASE WHEN session_id NOT IN (SELECT unnest(?::VARCHAR[])) THEN session_id END AS sid,
-                    CASE WHEN logon_id NOT IN (SELECT unnest(?::VARCHAR[])) THEN logon_id END AS lid,
-                    trim(split_part(list_last(string_split(lower("user"), chr(92))), '@', 1)) AS account_key
-                FROM logs JOIN frequency USING (action)
-                WHERE canonical_host = ? AND ts BETWEEN ? AND ?
-                  AND lower(image) = image_key AND lower(command) = command_key
-                  AND (action = 'login' OR freq <= 3)
-                  AND NOT starts_with(source_type, 'zeek_')
+                    CASE WHEN logon_id NOT IN (SELECT unnest(?::VARCHAR[])) THEN logon_id END AS lid
+                FROM logs WHERE canonical_host = ? AND NOT starts_with(source_type, 'zeek_')
+                  AND action IN ({SESSION_EXECUTION},{SESSION_ENTRY})
             ),
             aliases AS (
                 SELECT lid, account_key, min(sid) AS sid
-                FROM candidates WHERE sid IS NOT NULL AND lid IS NOT NULL
+                FROM identity WHERE sid IS NOT NULL AND lid IS NOT NULL
                 GROUP BY lid, account_key HAVING count(DISTINCT sid) = 1
             ),
+            normalized AS (
+                SELECT identity.*,
+                    coalesce('session:' || identity.sid, 'session:' || aliases.sid,
+                             'logon:' || identity.lid) AS session_key
+                FROM identity LEFT JOIN aliases USING (lid, account_key)
+            ),
+            image_frequency AS (
+                SELECT image_key, count(*) AS image_total,
+                    count(DISTINCT (session_key, account_key)) FILTER (WHERE session_key IS NOT NULL) AS image_sessions
+                FROM normalized WHERE action IN ({SESSION_EXECUTION}) AND image_key <> ''
+                GROUP BY image_key
+            ),
+            command_frequency AS (
+                SELECT action, image_key, command_key, count(*) AS cmd_freq
+                FROM normalized WHERE action IN ({SESSION_EXECUTION}) GROUP BY ALL
+            ),
             grouped_events AS (
-                SELECT candidates.*,
-                    coalesce('session:' || candidates.sid, 'session:' || aliases.sid,
-                             'logon:' || candidates.lid) AS session_key
-                FROM candidates LEFT JOIN aliases USING (lid, account_key)
-                WHERE candidates.sid IS NOT NULL OR candidates.lid IS NOT NULL
+                SELECT logs.*, normalized.session_key, normalized.account_key, normalized.image_key, normalized.command_key,
+                    coalesce(image_sessions, 0) AS image_sessions, coalesce(image_total, 0) AS image_total,
+                    coalesce(cmd_freq, 0) AS cmd_freq,
+                    normalized.action IN ({SESSION_EXECUTION}) AS executable,
+                    normalized.action IN ({SESSION_ENTRY}) AS entry,
+                    ltrim(list_last(string_split(replace(normalized.image_key, chr(92), '/'), '/')), '-') AS bin
+                FROM normalized JOIN logs USING (log_id)
+                LEFT JOIN image_frequency ON normalized.image_key = image_frequency.image_key
+                LEFT JOIN command_frequency ON normalized.action = command_frequency.action
+                    AND normalized.image_key = command_frequency.image_key
+                    AND normalized.command_key = command_frequency.command_key
+                WHERE normalized.session_key IS NOT NULL AND normalized.ts BETWEEN ? AND ?
             ),
             timed_events AS (
                 SELECT *, lag(ts) OVER (PARTITION BY {SESSION_EVENT_KEY} ORDER BY ts, log_id) AS previous_ts
@@ -351,36 +592,67 @@ class LogEngine:
                 FROM event_groups
             ),
             deduped AS (
-                SELECT * FROM source_events
+                SELECT *,
+                    executable AND image_sessions = 1 AND image_total <= 3 AS novel,
+                    executable AND regexp_replace(bin, '[.]exe$', '') IN (SELECT unnest(?::VARCHAR[])) AS dev,
+                    max(ts) FILTER (WHERE entry) OVER (
+                        PARTITION BY session_key, account_key ORDER BY ts RANGE UNBOUNDED PRECEDING
+                    ) AS preceding_entry
+                FROM source_events
                 QUALIFY row_number() OVER (
                     PARTITION BY {SESSION_EVENT_KEY}, event_group, source_pos ORDER BY {SOURCE_ORDER}
                 ) = 1
             ),
+            classified AS (
+                SELECT *, executable AND NOT dev AND cmd_freq <= 3 AS non_dev_rare,
+                    executable AND ts - preceding_entry <= 8 AND (
+                        bin IN ('login','bash','sh','dash','zsh','fish','cmd.exe','powershell.exe','pwsh','pwsh.exe')
+                        OR (bin = 'systemd' AND contains(command_key, '--user'))
+                    ) AS bootstrap
+                FROM deduped
+            ),
             sessions AS (
                 SELECT session_key, account_key, min(ts) AS start_ts, max(ts) AS end_ts,
-                    count(*) AS event_count,
-                    count(*) FILTER (WHERE action IN ('create','command','privileged_command')) AS commands,
+                    count(*) AS event_count, bool_or(action = 'login') AS has_login,
+                    count(DISTINCT image_key) FILTER (WHERE novel) AS novel_images,
+                    count(*) FILTER (WHERE non_dev_rare) AS non_dev_count,
+                    avg(dev::INTEGER) AS dev_ratio,
                     min(abs(ts - ?)) AS distance
-                FROM deduped GROUP BY ALL
-                HAVING count(*) >= 2 AND count(*) FILTER (WHERE action <> 'login') >= 1
-                ORDER BY commands DESC, distance, session_key, account_key LIMIT ?
+                FROM classified GROUP BY ALL
+                HAVING count(*) >= 2 AND bool_or(entry OR non_dev_rare OR (novel AND NOT dev))
+                ORDER BY (novel_images > 0) DESC, novel_images DESC, non_dev_count DESC,
+                    (dev_ratio < 0.5) DESC, distance, session_key, account_key LIMIT ?
             )
-            SELECT {SELECT}, session_key, account_key, start_ts, end_ts, event_count
-            FROM deduped JOIN sessions USING (session_key, account_key)
+            SELECT {SELECT}, session_key, account_key, start_ts, end_ts, event_count,
+                novel_images, has_login, non_dev_count, dev_ratio, image_sessions, image_total, cmd_freq, novel,
+                bootstrap
+            FROM classified JOIN sessions USING (session_key, account_key)
+            WHERE entry OR bootstrap OR novel OR non_dev_rare
             QUALIFY row_number() OVER (PARTITION BY session_key, account_key ORDER BY ts, log_id) <= ?
-            ORDER BY commands DESC, distance, session_key, account_key, ts, log_id
+            ORDER BY (novel_images > 0) DESC, novel_images DESC, non_dev_count DESC,
+                (dev_ratio < 0.5) DESC, distance, session_key, account_key, ts, log_id
             """,
-            [anchor.canonical_host, invalid, invalid, anchor.canonical_host,
-             anchor.ts - window, anchor.ts + window, anchor.ts, max_sessions, per_session],
+            [invalid, invalid, anchor.canonical_host, anchor.ts - window, anchor.ts + window,
+             sorted(ROUTINE_DEV_BINS), anchor.ts, max_sessions, per_session],
         )
         result = {}
-        for values in cursor.fetchall():
-            key, user, start, end, count = values[len(COLUMNS):]
+        for values in rows:
+            (key, user, start, end, count, novel_images, has_login, non_dev_count, dev_ratio,
+             image_sessions, image_total, cmd_freq, novel, bootstrap) = values[len(COLUMNS):]
             summary = result.setdefault((key, user), {
                 "session_key": key, "user": user, "start_ts": start, "end_ts": end,
-                "event_count": count, "rows": [],
+                "event_count": count, "novel_image_count": novel_images, "has_login": has_login,
+                "non_dev_rare": non_dev_count, "dev_ratio": round(dev_ratio, 3), "rows": [], "row_meta": {},
             })
-            summary["rows"].append(LogRecord(*values[:len(COLUMNS)]))
+            row = LogRecord(*values[:len(COLUMNS)])
+            summary["rows"].append(row)
+            if row.action in {"create", "command", "privileged_command"}:
+                summary["row_meta"][row.log_id] = {
+                    "image_sessions": image_sessions, "image_total": image_total,
+                    "cmd_freq": cmd_freq, "is_novel_image": novel,
+                }
+                if bootstrap:
+                    summary["row_meta"][row.log_id]["bootstrap"] = True
         return list(result.values())
 
     def raw_record(self, row, check_deadline, max_rows=50000):

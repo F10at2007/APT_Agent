@@ -1,18 +1,26 @@
 """DataCon contest entry point. All user data is read from the mounted index."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+import errno
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
 from .agent import APTHunterAgent
 from .detection import FALLBACK_SCORE, detect
 from .gateway import BudgetPool, Gateway, env_float
 from .log_engine import LogEngine
-from .orchestrator import cluster_alerts
 from .prediction import EvidenceNode, build_prediction, empty_prediction, validate_prediction
 from .records import grouped_index
 from .signals import PRECEDING_LOGIN, strong_signals
+
+
+def contest_budget(scenario_count):
+    default = min(19.0, max(1.0, round(scenario_count * 0.90, 2)))
+    return env_float("AGENT_BUDGET_CNY", default, 20.0)
 
 
 def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction: None):
@@ -45,47 +53,43 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
                 )
             )
         ][:48]
+        prediction_options["confirmed_tactics"] = {node.supporting_log_ids[0]: node.tactic_ids for node in fallback}
         prediction = build_prediction(engine, fallback, scores, index_ids, budget.check, **prediction_options)
         checkpoint(prediction)
         if gateway.models:
             agent = APTHunterAgent(engine, gateway, budget)
-            nodes = []
-            all_clusters = cluster_alerts(alerts, max_clusters=4)
-            strong_clusters = [c for c in all_clusters if any(a.row.log_id in strong_ids for a in c)]
-            selected_clusters = strong_clusters[:2] if strong_clusters else [c for c in all_clusters if c[0].score >= 6][:2]
-            for cluster in selected_clusters:
-                if budget.remaining_time(True) <= 1:
-                    break
-                try:
-                    nodes.extend(agent.investigate(cluster))
-                except TimeoutError:
-                    break
-                except Exception as error:
-                    # One malformed model response must not erase rule evidence
-                    # or prevent a different cluster from being investigated.
-                    print(f"[runner] investigation_error={type(error).__name__}", file=sys.stderr)
-                    continue
+            try:
+                nodes = agent.run(alerts, strong)
                 if nodes and budget.remaining_time():
-                    try:
-                        updated = build_prediction(
-                            engine, [*nodes, *fallback], scores, index_ids, budget.check, **prediction_options,
-                        )
-                    except (TimeoutError, ValueError):
-                        break
+                    updated = build_prediction(
+                        engine, [*nodes, *fallback], scores, index_ids, budget.check, **prediction_options,
+                    )
+                    checkpoint(updated)
                     prediction = updated
-                    checkpoint(prediction)
+            except Exception as error:
+                print(f"[runner] investigation_error={type(error).__name__}", file=sys.stderr)
     validate_prediction(prediction, index_ids)
     return prediction, count
 
 
 def write_prediction(path, prediction):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
+    content = json.dumps(prediction, ensure_ascii=False, indent=2) + "\n"
+    temporary = None
     try:
-        temporary.write_text(json.dumps(prediction, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Stage outside ANSWER_PATH. A standalone answer mount may cross filesystems.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".apt-predict-",
+                                         dir=path.parents[2], delete=False) as staged:
+            temporary = Path(staged.name)
+            staged.write(content)
         temporary.replace(path)
+    except OSError as error:
+        if error.errno not in {errno.EXDEV, errno.EACCES, errno.EPERM, errno.EROFS}:
+            raise
+        path.write_text(content, encoding="utf-8")
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -105,12 +109,18 @@ def main():
     if not indexes:
         print("[runner] No indexed scenarios", file=sys.stderr)
         return 1
-    pool = BudgetPool(env_float("AGENT_BUDGET_CNY", 3.0, 3.0), env_float("AGENT_TIME_SECONDS", 3300, 3300))
+    pool = BudgetPool(contest_budget(len(indexes)), env_float("AGENT_TIME_SECONDS", 3300, 3300))
     gateway = Gateway.from_env()
-    failures = 0
-    for number, index in enumerate(indexes):
+    try:
+        concurrency = max(1, min(4, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
+    except ValueError:
+        concurrency = 2
+    concurrency = min(concurrency, len(indexes))
+
+    def run_scenario(number, index):
+        failures = 0
         name = index.parent.name
-        budget = pool.allocate(len(indexes) - number)
+        budget = pool.allocate(len(indexes) - number, concurrency)
         started = time.monotonic()
         target = answer_root / name / "predict.json"
         saved = [empty_prediction()]
@@ -135,14 +145,24 @@ def main():
             failures += 1
             print(f"[runner] scenario={name} write_error={type(error).__name__}", file=sys.stderr)
         usage = budget.counters
+        stages = {
+            stage: {**(asdict(budget.stages[stage]) if stage in budget.stages else {}),
+                    "seconds": round(seconds, 3), "errors": budget.stage_errors.get(stage, 0)}
+            for stage, seconds in budget.stage_seconds.items()
+        }
         print(
             f"[runner] scenario={name} indexed={count} predicted={len(prediction['physical_id_set'])} "
             f"seconds={time.monotonic() - started:.2f} calls={usage.calls} failed_calls={usage.failed_requests} "
             f"prompt_tokens={usage.prompt} completion_tokens={usage.completion} "
             f"estimated_prompt_tokens={usage.estimated_prompt} estimated_completion_tokens={usage.estimated_completion} "
-            f"cost_cny={budget.spent:.6f}",
+            f"cost_cny={budget.spent:.6f} stages={json.dumps(stages, separators=(',', ':'))}",
             file=sys.stderr,
         )
+        return failures
+
+    with ThreadPoolExecutor(max_workers=concurrency) as workers:
+        jobs = [workers.submit(run_scenario, number, index) for number, index in enumerate(indexes)]
+        failures = sum(job.result() for job in jobs)
     done.write_bytes(b"")
     return int(bool(failures))
 

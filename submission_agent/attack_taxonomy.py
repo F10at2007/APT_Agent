@@ -8,7 +8,7 @@ TACTIC_NAMES = {
     "TA0004": "Privilege Escalation", "TA0005": "Defense Evasion",
     "TA0006": "Credential Access", "TA0007": "Discovery", "TA0008": "Lateral Movement",
     "TA0009": "Collection", "TA0011": "Command and Control", "TA0010": "Exfiltration",
-    "TA0040": "Impact",
+    "TA0040": "Impact", "TA0112": "Defense Impairment",
 }
 ICS_TACTIC_NAMES = {
     "TA0100": "Collection", "TA0101": "Command and Control", "TA0102": "Discovery",
