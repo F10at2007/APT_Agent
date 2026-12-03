@@ -34,9 +34,10 @@ STRONG_ROUTE = (
     ("glm-5.3", "low"), ("hy4", "low"), ("deepseek-v4.1-flash", "low"),
     ("glm-5.3-flash", "low"), ("hy4-flash", "low"),
 )
-OUTPUT_TOKENS = 4096
-TRIAGE_OUTPUT_TOKENS = 4096
-VERIFIER_OUTPUT_TOKENS = 4096
+OUTPUT_TOKENS = 8192
+TRIAGE_OUTPUT_TOKENS = 8192
+VERIFIER_OUTPUT_TOKENS = 8192
+RESERVE_OUTPUT_TOKENS = 4096
 ATTEMPTS_PER_MODEL = 2
 MAX_REQUEST_SECONDS = 60
 STRONG_REQUEST_SECONDS = 90
@@ -223,7 +224,8 @@ class Gateway:
         if route:
             with budget._lock:
                 budget.verifier_reserve = min(budget.cap * .35, max(
-                    model.cost(VERIFIER_PROMPT_TOKENS, self.verifier_output_tokens) for model in route
+                    model.cost(VERIFIER_PROMPT_TOKENS, min(self.verifier_output_tokens, RESERVE_OUTPUT_TOKENS))
+                    for model in route
                 ))
 
     @classmethod
@@ -250,18 +252,23 @@ class Gateway:
 
         return asyncio.run(bounded())
 
-    def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None, effort=None, single_attempt=False):
+    def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None,
+                 effort=None, single_attempt=False, model_limit=None, truncation_retry_seconds=None,
+                 truncation_retry_messages=None):
         route = self.routes[tier]
         start = 0 if model_hint is None else model_hint
         with budget._lock:
             stats = budget.stages.setdefault(stage or tier, Counters())
         protect = stage in {"triage", "explorer"}
         max_seconds = STRONG_REQUEST_SECONDS if tier == "strong" else MAX_REQUEST_SECONDS
-        max_output = (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
-                      self.verifier_output_tokens if stage == "verifier" else
-                      VERIFIER_OUTPUT_TOKENS if tier == "strong" else OUTPUT_TOKENS)
-        for index in range(start, min(start+1,len(route)) if single_attempt else len(route)):
+        default_output = (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
+                          self.verifier_output_tokens if stage in {"verifier", "audit"} else OUTPUT_TOKENS)
+        end = len(route) if model_limit is None else min(len(route), start + model_limit)
+        if single_attempt:
+            end = min(end, start + 1)
+        for index in range(start, end):
             model = route[index]
+            max_output = default_output
             body = {
                 "model": model.name, "messages": messages,
                 "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
@@ -270,10 +277,10 @@ class Gateway:
                 body["tools"] = tools
             elif json_mode:
                 body["response_format"] = {"type": "json_object"}
-            reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-            reserve = model.cost(reserved_prompt, max_output)
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
+                reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
+                reserve = model.cost(reserved_prompt, min(max_output, RESERVE_OUTPUT_TOKENS))
                 queued = budget.pool.clock()
                 deadline = budget.request_deadline
                 budget.request_deadline = None
@@ -297,7 +304,10 @@ class Gateway:
                     break
                 active_reserve = reserve
                 try:
-                    response = self.send(body.copy(), min(max_seconds, budget.remaining_time(True, protect)))
+                    timeout = max_seconds
+                    if attempt and body.get("messages") is truncation_retry_messages:
+                        timeout = max(timeout, truncation_retry_seconds or 0)
+                    response = self.send(body.copy(), min(timeout, budget.remaining_time(True, protect)))
                 except httpx.HTTPStatusError as error:
                     status = error.response.status_code
                     if "response_format" in body and status in {400, 422}:
@@ -328,10 +338,16 @@ class Gateway:
                         if choice.get("finish_reason") == "length":
                             budget.count(stats, "truncated")
                             body["reasoning_effort"] = "none" if "none" in model.supported_efforts else "low"
-                            if stage in {"verifier", "audit"}:
-                                max_output = max(6144, max_output)
+                            if stage in {"verifier", "audit", "triage"}:
+                                max_output = min(16384, max(12288, int(max_output * 1.5)))
                                 body["max_tokens"] = max_output
-                                reserve = model.cost(reserved_prompt, max_output)
+                            if truncation_retry_messages is not None:
+                                body["messages"] = truncation_retry_messages
+                            if truncation_retry_seconds and budget.request_deadline is not None:
+                                # The first response may consume almost the entire request window.
+                                # Give the longer retry its own window within the scene deadline.
+                                budget.request_deadline = min(
+                                    budget.model_deadline, budget.pool.clock() + truncation_retry_seconds)
                         elif isinstance(choice.get("message"), dict):
                             return index, choice["message"]
                     retry = True

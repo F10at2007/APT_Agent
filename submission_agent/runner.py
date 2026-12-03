@@ -58,9 +58,13 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
             agent = APTHunterAgent(engine, gateway, budget, graph=graph, storylines=storylines)
             try:
                 nodes = agent.run(alerts, strong)
-                if agent.verifier_succeeded and budget.remaining_time():
+                if (agent.verifier_succeeded or nodes) and budget.remaining_time():
+                    # Strong signals already passed an independent offline confirmation chain.
+                    # Keep their evidence and tactic votes alongside the verifier's findings.
+                    retained = [node for node in fallback
+                                if node.supporting_log_ids[0] in strong_ids or not agent.verifier_succeeded]
                     updated = build_prediction(
-                        engine, nodes, scores, index_ids, budget.check, **prediction_options,
+                        engine, [*retained, *nodes], scores, index_ids, budget.check, **prediction_options,
                     )
                     checkpoint(updated)
                     prediction = updated

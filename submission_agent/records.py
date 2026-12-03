@@ -282,6 +282,9 @@ def windows(row, data):
     row.ts = epoch(first(data, "System.TimeCreated"))
     row.event_id = str(first(data, "System.EventID"))
     row.action = XML_ACTIONS[row.source_type].get(row.event_id, "")
+    if row.event_id == "104" and first(data, "System.Channel") == "System" and (
+            first(data, "System.Provider") == "Microsoft-Windows-Eventlog"):
+        row.action = "clear_log"
     row.object_type = "WINDOWS_EVENT"
     row.process_guid = norm(first(data, "ProcessGuid", "ProcessGUID", "SourceProcessGuid"))
     row.actor_id = norm(first(data, "ParentProcessGuid", "ParentProcessGUID"))
@@ -386,8 +389,6 @@ def syslog(row, text, year_hint):
         row.command = message.split("COMMAND=", 1)[1]
     elif program.lower() in {"useradd", "usermod", "passwd"}:
         row.action = "account_change"
-    elif program.lower() == "systemd" and re.search(r"\b(?:started|starting|created)\b", message, re.I):
-        row.action = "service"
 
 
 def normalize_protocol(value):

@@ -4,7 +4,8 @@ import re
 
 from .attack_taxonomy import valid_tactic
 from .corroboration import NETWORK_ACTIONS, expand, unique_termination
-from .detection import INTERPRETER, PERSISTENCE, RISKY_PARENT, basename, external, path
+from .detection import (COMMAND_ACTIONS, DOWNLOAD, INTERPRETER, PERSISTENCE, RISKY_PARENT,
+                        TUNNEL, UNUSUAL_PATH, basename, external, path)
 
 
 @dataclass(slots=True)
@@ -23,6 +24,8 @@ NETWORK_COMMAND = re.compile(
     r"(?=[\s\"']|$)", re.I,
 )
 SCRIPT_ARGUMENT = re.compile(r"\.(?:ps1|vbs|js|hta|bat|cmd|sh|bash|py|pl)(?=[\s\"']|$)", re.I)
+REMOTE_LOGON = re.compile(r"(?:^|\bLogonType=)(?:3|8|10)\b", re.I)
+WEB_WORKER = re.compile(r"(?:w3wp|httpd|apache2|nginx|tomcat|php-fpm)(?:\.exe)?$", re.I)
 RESOURCE_FILE = re.compile(
     r"\.(?:dll|pri|mui|resx?|resources|dat|csv|json|xml|ini|txt)(?=[\s\"',;]|$)", re.I,
 )
@@ -45,6 +48,25 @@ def resource_only(records):
              or len(RESOURCE_FILE.findall(row.command)) >= 2)
         for row in records
     ) and any(row.action != "terminate" for row in records)
+
+
+def initial_access_record(row):
+    if row.action == "http":
+        return True
+    if row.action in {"login", "explicit_login", "session_open"} and row.src_ip:
+        return row.src_ip not in {"127.0.0.1", "::1", "0.0.0.0", "::", "-"} and (
+            row.action == "explicit_login" or row.source_type in {"ecar", "syslog"}
+            or external(row.src_ip) or bool(REMOTE_LOGON.search(row.detail))
+        )
+    if row.action == "create":
+        parent = basename(row.parent)
+        if RISKY_PARENT.fullmatch(parent) and (
+                INTERPRETER.fullmatch(basename(row.image)) or WEB_WORKER.fullmatch(parent)):
+            return bool(row.image)
+        if UNUSUAL_PATH.search(path(row.image)) and "/downloads/" in path(row.image):
+            return True
+    return (row.action in COMMAND_ACTIONS and bool(DOWNLOAD.search(row.command))
+            and bool(UNUSUAL_PATH.search(path(row.command))))
 
 
 def empty_prediction():
@@ -81,17 +103,16 @@ def supported_tactics(node, records, c2_signal_ids):
             tactics.discard("TA0003")
     confirmed_c2 = any(row.log_id in c2_signal_ids for row in records)
     if "TA0011" in tactics and not confirmed_c2 and not any(
-            row.action in C2_ACTIONS or NETWORK_COMMAND.search(row.command) for row in records):
+            row.action in C2_ACTIONS or NETWORK_COMMAND.search(row.command) or TUNNEL.search(row.command)
+            for row in records):
         tactics.discard("TA0011")
-    if "TA0001" in tactics and not any(
-            row.action == "http" or (row.action == "login" and external(row.src_ip))
-            or (row.action == "create" and RISKY_PARENT.fullmatch(basename(row.parent))
-                and INTERPRETER.fullmatch(basename(row.image))) for row in records):
+    if "TA0001" in tactics and not any(initial_access_record(row) for row in records):
         tactics.discard("TA0001")
     if confirmed_c2 and "TA0002" in tactics and not any(
-            row.action in {"command", "privileged_command"}
+            row.action in {"command", "scheduled_command", "privileged_command", "script_block"}
             or (row.action == "create" and (INTERPRETER.fullmatch(basename(row.image))
-                or SCRIPT_ARGUMENT.search(row.command) or NETWORK_COMMAND.search(row.command)))
+                or SCRIPT_ARGUMENT.search(row.command) or NETWORK_COMMAND.search(row.command)
+                or UNUSUAL_PATH.search(path(row.image))))
             for row in records):
         tactics.discard("TA0002")
     return tactics
@@ -134,15 +155,17 @@ def build_prediction(engine, nodes, signal_scores, index_ids, check_deadline=lam
                     if row.log_id in index_ids:
                         records[row.log_id] = row
         tactics = supported_tactics(node, records.values(), c2_signal_ids)
-        direct_ids = set(node.supporting_log_ids)
+        direct_ids = {log_id: position for position, log_id in enumerate(node.supporting_log_ids)}
         for row in records.values():
             ids[row.log_id] = None
             for tactic in tactics:
                 candidates = ranked.setdefault(tactic, {})
                 rank = (
                     tactic in confirmed_tactics.get(row.log_id, ()),
-                    CONFIDENCE[node.confidence], DIRECT.get(row.action, 3),
-                    signal_scores.get(row.log_id, 0), row.log_id in direct_ids,
+                    CONFIDENCE[node.confidence],
+                    tactic == "TA0001" and initial_access_record(row),
+                    row.log_id in direct_ids, DIRECT.get(row.action, 3),
+                    signal_scores.get(row.log_id, 0), -direct_ids.get(row.log_id, 0),
                 )
                 candidates[row.log_id] = max(rank, candidates.get(row.log_id, rank))
     prediction = {

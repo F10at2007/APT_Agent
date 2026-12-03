@@ -10,7 +10,7 @@ from itertools import zip_longest
 from .corroboration import lookup
 from .log_engine import INVALID_LOGON_IDS
 
-from .detection import INTERPRETER, UNUSUAL_PATH, basename, external, path
+from .detection import COMMAND_ACTIONS, INTERPRETER, UNUSUAL_PATH, basename, external, path
 from .log_engine import compact, ROUTINE_DEV_BINS
 
 
@@ -47,7 +47,13 @@ class ProvenanceGraph:
         self.alerts = {a.row.log_id: a for a in alerts}
         # Include the full timeline; cutting off the earliest rows systematically
         # loses incidents occurring later in a scene.
-        actions = "'create','terminate','login','login_failed','explicit_login','session_open','command','privileged_command','file_write','module','driver_load','flow','conn','http','dns','ssl','files','x509','share','pipe','service','task','registry','inject','access_process','read','script_block'"
+        actions = (
+            "'create','terminate','login','login_failed','explicit_login','session_open','command',"
+            "'privileged_command','file_write','module','driver_load','flow','conn','http','dns','ssl',"
+            "'files','x509','share','pipe','service','task','registry','inject','access_process','read',"
+            "'script_block','clear_log','wmi','timestomp','ad_access','kerberos','account_change',"
+            "'file_delete','scheduled_command','file_stream','priv_login'"
+        )
         total = engine.fetch_all(f"SELECT count(*) FROM logs WHERE ts IS NOT NULL AND action IN ({actions})")[0][0]
         rows = engine.select(f"ts IS NOT NULL AND action IN ({actions})", [], total)
         rows.extend(a.row for a in alerts if a.row.ts is not None)
@@ -72,7 +78,7 @@ class ProvenanceGraph:
             SELECT canonical_host, src_ip, lower(target), count(*) FROM logs
             WHERE action='share' GROUP BY 1,2,3''')}
         from .signals import PACKAGE_CHILD, executes
-        process, identity, writes, sessions, flows = {}, {}, {}, {}, defaultdict(list)
+        process, identity, writes, sessions, flows, last_command = {}, {}, {}, {}, {}, {}
         failures = defaultdict(lambda: deque(maxlen=5))
         observations = defaultdict(lambda: deque(maxlen=4))
         host_ips = defaultdict(set)
@@ -116,10 +122,11 @@ class ProvenanceGraph:
                     relation_keys.append(('file_uid', uid))
             if row.action in {'flow', 'conn', 'ssl', 'http'} and all((row.src_ip, row.dst_ip, row.src_port, row.dst_port)):
                 relation_keys.append(('endpoint', row.src_ip, row.src_port, row.dst_ip, row.dst_port))
-            for key in relation_keys:
-                for previous in observations[key]:
-                    if previous.source_type != row.source_type and 0 <= ts - previous.ts <= 600:
-                        self.add(previous, row, 'observation')
+            for key in dict.fromkeys(relation_keys):
+                previous = next((prior for prior in reversed(observations[key])
+                                 if prior.source_type != row.source_type and ts - prior.ts <= 600), None)
+                if previous:
+                    self.add(previous, row, 'observation')
                 observations[key].append(row)
             image = path(row.image)
             pkey = (host, row.source_type, row.pid)
@@ -186,17 +193,32 @@ class ProvenanceGraph:
                         script = writes.get((host, path(token)))
                         if script and ts - script.ts <= 3600 and executes(row, path(token)):
                             self.add(script, row, 'write_exec')
-            session = row.session_id or (row.logon_id if row.logon_id not in {'0','997','998','999','-'} else '')
             keys = [(host, 'session', session)] if session else []
-            if not session and row.user and row.user.casefold() not in {'-', 'system', 'local system'}:
-                keys.append((host, 'user', row.user.casefold()))
+            user_key = (host, 'user', user) if user and user not in {'-', 'system', 'local system'} else None
+            if user_key and (not session or row.action in ENTRY):
+                keys.append(user_key)
             for key in keys:
-                if row.action in {'login','explicit_login','session_open'}:
+                if row.action in ENTRY:
                     sessions[key] = row
-                elif key in sessions and ts - sessions[key].ts <= (7200 if key[1] == 'session' else 120) and (key[1] == 'session' or sum(e[2] == 'session_user_window' for e in self.edges[sessions[key].log_id]) < 25):
-                    self.add(sessions[key], row, 'session' if key[1] == 'session' else 'session_user_window')
-            if row.action in {'flow','conn','http'} and row.dst_ip:
-                flows[row.src_ip].append(row)
+                    last_command.pop(key, None)
+                    continue
+                is_command = row.action in COMMAND_ACTIONS - {'create', 'service', 'task'}
+                entry = sessions.get(key)
+                if key[1] == 'session':
+                    if entry and ts - entry.ts <= 7200:
+                        self.add(entry, row, 'session')
+                elif entry and ts - entry.ts <= (1200 if is_command else 120):
+                    if sum(e[2] == 'session_user_window' for e in self.edges[entry.log_id]) < 25:
+                        self.add(entry, row, 'session_user_window')
+                if is_command:
+                    previous = last_command.get(key)
+                    if previous and ts - previous.ts <= 600:
+                        self.add(previous, row, 'session_command')
+                    last_command[key] = row
+            if row.action in {'flow','conn','http'} and row.src_ip and row.dst_ip:
+                # Keep the latest observation per endpoint pair and sensor host.
+                pair = flows.setdefault((row.src_ip, row.dst_ip), {})
+                pair[row.canonical_host] = row
             if row.action == 'login_failed' and row.src_ip:
                 failures[(host, row.src_ip, row.user.casefold())].append(ts)
             if row.action in {'login','explicit_login','share','pipe','service','task'} and row.src_ip:
@@ -208,14 +230,14 @@ class ProvenanceGraph:
                                 and ts - failures[(host,row.src_ip,row.user.casefold())][0] <= 300))))
                 if not risky:
                     continue
-                for flow in flows.get(row.src_ip, [])[-2:]:
-                    if (flow.canonical_host != host and flow.dst_ip in host_ips[host]
-                            and 0 <= ts - flow.ts <= 60):
-                        self.add(flow, row, 'lateral')
+                matches = [flow for dst in host_ips[host] for sensor, flow in flows.get((row.src_ip, dst), {}).items()
+                           if sensor != host and 0 <= ts - flow.ts <= 60]
+                for flow in sorted(matches, key=lambda flow: (-flow.ts, flow.log_id))[:3]:
+                    self.add(flow, row, 'lateral')
         for row in rows:
             if row.action != 'create' or not UNUSUAL_PATH.search(path(row.image)) or PACKAGE_CHILD.fullmatch(basename(row.parent)):
                 continue
-            related = self.edges[row.log_id]
+            related = self.edges.get(row.log_id, ())
             children = [self.rows[b] for a, b, kind in related if a == row.log_id and kind == 'process'
                         and INTERPRETER.fullmatch(basename(self.rows[b].image))]
             modules = [self.rows[b] for a, b, kind in related if a == row.log_id and kind == 'effect'
@@ -330,7 +352,7 @@ class ProvenanceGraph:
         for group in seed_groups + [[i] for i in seeds]:
             group = list(dict.fromkeys(group))[:80]
             ids, edges = self.expand(group,hops=4,limit=80)
-            if len(ids)<2:
+            if len(ids) < 2 and not any(i in self.alerts and self.alerts[i].score >= 6 for i in ids):
                 continue
             nodes = set(ids)
             # Seed coordinates define the incident; a high-degree neighbor cannot join unrelated sessions.

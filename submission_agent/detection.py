@@ -38,6 +38,28 @@ DISCOVERY = re.compile(r"(?:^|[\\/\s])(?:whoami|ipconfig|systeminfo|tasklist|nlt
                        r"\b(?:id|uname|hostname)\b(?:\s+-[a-z]+)?\s*$", re.I)
 COLLECTION = re.compile(r"\b(?:7z|rar|tar|zip|compress-archive)(?:\.exe)?\b.*"
                         r"(?:\b(?:a|create)\b|-[a-z]*c[a-z]*\b|\.(?:zip|rar|7z|tgz|tar)\b)", re.I)
+RECOVERY_TAMPERING = re.compile(
+    r"\b(?:vssadmin|wbadmin|diskshadow)(?:\.exe)?\b.*\bdelete\b"
+    r"|\bbcdedit(?:\.exe)?\b.*\brecoveryenabled\s+no\b", re.I)
+DEFENSE_TAMPERING = re.compile(
+    r"\bnetsh(?:\.exe)?\b.*\bfirewall\b.*\bstate\s+off\b"
+    r"|\bset-netfirewallprofile\b.*\b-enabled\s+\$?false\b"
+    r"|\b(?:sc|net)(?:\.exe)?\s+stop\s+(?:windefend|mpssvc)\b", re.I)
+TUNNEL = re.compile(
+    r"(?:^|\s)ssh(?:\.exe)?\b[^\n]*\s-[LRD](?=\s|\d)"
+    r"|\bnetsh(?:\.exe)?\b.*\bportproxy\b.*\badd\b"
+    r"|/dev/tcp/|\b(?:nc|ncat)\s.*\s-e\s")
+CREDENTIAL_TOOL = re.compile(
+    r"\b(?:procdump(?:64)?(?:\.exe)?\b.*\blsass\b|rundll32(?:\.exe)?\b.*\bcomsvcs\.dll\b"
+    r"|(?:rubeus|kekeo)(?:\.exe)?\b.*\b(?:kerberoast|asreproast|asktgs)\b)", re.I)
+UNIX_EXEC_PREP = re.compile(
+    r"\bchmod\s+(?:[ugoa]*\+x|[0-7]*[1357][0-7]{2})\s+"
+    r"|\bbase64\s+(?:-d\b|--decode\b)|\bxxd\s+-r\b", re.I)
+PRIVILEGE_MECHANISM = re.compile(
+    r"\bchmod\s+(?:u\+s|[4-7][0-7]{3})\s+|\bsetcap\s+(?:['\"])?cap_(?:setuid|sys_admin)\b", re.I)
+REMOTE_ADMIN = re.compile(
+    r"\b(?:psexec(?:64)?|paexec)(?:\.exe)?\s+.*\\\\"
+    r"|\b(?:sc|schtasks)(?:\.exe)?\s+\\\\\S+", re.I)
 EXFIL = re.compile(r"\b(?:curl|wget|scp|rclone)(?:\.exe)?\b.*"
                    r"(?:--upload-file|--data-binary|\s-T\s|--post-file|\bcopy\b)", re.I)
 WEB_ATTACK = re.compile(r"(?:[?&](?:cmd|command|exec|shell)=.{2,}|"
@@ -48,7 +70,7 @@ UNUSUAL_PATH = re.compile(r"(?:^|/)(?:temp|tmp|public|programdata|downloads|appd
 RISKY_PARENT = re.compile(r"(?:winword|excel|outlook|powerpnt|w3wp|httpd|apache2|nginx|tomcat|php-fpm)(?:\.exe)?$", re.I)
 INTERPRETER = re.compile(r"(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|"
                          r"bash|dash|sh|zsh|python[\d.]*|perl)(?:\.exe)?$", re.I)
-COMMAND_ACTIONS = {"create", "command", "scheduled_command", "privileged_command", "service", "task"}
+COMMAND_ACTIONS = {"create", "command", "scheduled_command", "privileged_command", "service", "task", "script_block"}
 FALLBACK_SCORE = 8
 CANDIDATE_LIMIT = 420
 
@@ -100,21 +122,29 @@ def evaluate(row, count, target_count):
             add(4, "TA0002", "encoded or indirect execution")
         if row.command and DOWNLOAD.search(command):
             add(3, "TA0011", "command-line transfer")
-        if row.command and CREDENTIAL.search(command):
+        if row.command and (CREDENTIAL.search(command) or CREDENTIAL_TOOL.search(command)):
             add(6, "TA0006", "credential material access")
         if row.command and EVASION.search(command):
             add(9, "TA0005", "log removal or security settings change")
+        if row.command and (RECOVERY_TAMPERING.search(command) or DEFENSE_TAMPERING.search(command)):
+            add(6, "TA0005", "recovery or endpoint protection settings tampering")
+        if row.command and TUNNEL.search(command):
+            add(5, "TA0011", "command indicates tunneling or remote shell linkage")
+        if row.command and UNIX_EXEC_PREP.search(command) and UNUSUAL_PATH.search(path(command)):
+            add(4, "TA0002", "script decoded or marked executable in a writable location")
+        if row.command and PRIVILEGE_MECHANISM.search(command) and UNUSUAL_PATH.search(path(command)):
+            add(6, "TA0004", "privileged execution capability assigned in a writable location")
         if (row.command and PERSISTENCE.search(path(command))
                 and not (CRON_DISPATCH.search(command) and not COMMAND_WRITE.search(command)
                          and not PERSISTENCE.search(path(CRON_DISPATCH.sub("", command))))):
             add(6, "TA0003", "startup or account configuration modification")
-        if row.command and LATERAL.search(command):
+        if row.command and (LATERAL.search(command) or REMOTE_ADMIN.search(command)):
             add(7, "TA0008", "remote execution command")
         if DISCOVERY.search(command):
             add(3, "TA0007", "host or account discovery")
         if row.command and COLLECTION.search(command):
             if not (re.search(r"(?i)\.log\b", command) and not CREDENTIAL.search(command)):
-                add(3, "TA0009", "archive staging")
+                add(4 if UNUSUAL_PATH.search(path(command)) else 3, "TA0009", "archive staging")
         if row.command and EXFIL.search(command):
             add(6, "TA0010", "explicit file upload")
         if row.action == "privileged_command" and score:
@@ -148,7 +178,7 @@ def evaluate(row, count, target_count):
         if row.action == "driver_load" and UNUSUAL_PATH.search(target):
             add(4, "TA0004", "driver loaded from writable path")
         if row.action == "kerberos" and row.event_id == "4769" and re.search(r"TicketEncryptionType=(?:0x17|23)\b", row.detail, re.I):
-            add(5, "TA0006", "service ticket requested with RC4 encryption")
+            add(6 if count <= 3 else 5, "TA0006", "service ticket requested with RC4 encryption")
         if row.action == "ad_access" and re.search(r"replicat|1131f6a[ad]|89e95b76", row.detail, re.I):
             add(6, "TA0006", "directory replication access")
         if row.action == "account_change" and row.event_id in {"4720", "4728", "4732", "4756"}:
@@ -208,7 +238,7 @@ def evaluate(row, count, target_count):
 def detect(engine, deadline_check):
     # Frequency partitions retain sensor type so mirrored events do not inflate a baseline.
     behaviors = (
-        "'create','command','scheduled_command','privileged_command','service','task','registry',"
+        "'create','command','scheduled_command','privileged_command','service','task','script_block','registry',"
         "'file_write','module','wmi','inject','clear_log','access_process','http','dns','flow','conn',"
         "'ssl','x509','files','share','login','timestomp','driver_load','ad_access','kerberos','account_change','file_delete'"
     )

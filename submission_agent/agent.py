@@ -12,7 +12,8 @@ from .detection import Alert, path
 from .gateway import MAX_REQUEST_SECONDS, STRONG_REQUEST_SECONDS, VERIFIER_SECONDS
 from .log_engine import FILTERS, INVALID_LOGON_IDS, compact
 from .orchestrator import cluster_alerts
-from .prediction import EvidenceNode
+from .prediction import EvidenceNode, initial_access_record
+from .provenance import ENTRY, STRONG_EDGES
 
 FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -26,12 +27,11 @@ TACTICS = (
 )
 
 TRIAGE = EVIDENCE_RULE + (
-    "You are Triage for a defensive endpoint and network investigation. Choose up to four distinct leads "
+    "You are Triage for a defensive endpoint and network investigation. Choose up to three distinct leads "
     "from candidate_clusters and candidate_storylines. Use one lead per independent chain. "
     "Do not require a known attack tool name; consider causal structure and unusual sessions. "
-    "A single suspicious command or login "
-    "is insufficient. "
-    "When no offline signals are confirmed and all candidates are routine, return an empty list. "
+    "Select a lead for causal anomalies, high-scoring behavior, suspicious external communication, "
+    "unusual lateral authentication or novel sessions. Return an empty list only when all activity is routine. "
     "Keep focus to one short sentence and output only the JSON object. "
     'Return JSON {"leads":[{"lead_id":"lead-1","anchor_ids":["shown candidate log_id"],"focus":"what to investigate"}]}.'
 )
@@ -56,13 +56,17 @@ EXPLORER = EVIDENCE_RULE + SESSION_ATTRIBUTION + (
     "Return the final JSON when the lead is covered or further queries would repeat evidence. "
     'Use {"nodes":[{"supporting_log_ids":["shown log_id"],"tactic_ids":["TA0002"],'
     '"confidence":"high|medium","rationale":"one sentence tying the step to the incident"}]}. '
-    "Use one node per step with 1-2 directly supported tactics and only direct IDs. " + TACTICS
+    "Separate distinct attack steps and stages into nodes with 1-2 directly supported tactics each. "
+    "Order the most discriminating physical evidence first so each tactic has strong evidence in its first three slots. " + TACTICS
 )
 VERIFIER = EVIDENCE_RULE + SESSION_ATTRIBUTION + (
     "Do not label routine enterprise logins, SMB shares, updates or scheduled maintenance as lateral movement or discovery without a concrete malicious causal chain. Background anomalies alone may be benign; return empty when unsupported. "
+    "For a second incident require independent corroboration. Ordinary traffic from a shared parent process or nearby in time, "
+    "static web requests and service account logons do not establish a link to a suspicious child process. "
     "You are Verifier. Accept only high-confidence malicious observations. Exclude routine administration, "
     "log rotation, unrelated events and speculative tactic labels. Use 1-2 directly evidenced Enterprise "
-    "or ICS tactics per step. TA0011 requires network evidence, TA0001 requires observed external entry, "
+    "or ICS tactics per step. TA0011 requires network evidence, TA0001 requires observed entry (including "
+    "an internal pivot, service child process or initial execution of a downloaded artifact), "
     "TA0003 requires evidence of a mechanism that maintains access. Starting a previously installed service "
     "or launching an executable alone does not show persistence. Ordinary DLL or resource-file copies "
     "can support TA0005 for evidenced evasion or TA0002 for evidenced execution. Assign TA0003 only when "
@@ -75,7 +79,8 @@ VERIFIER = EVIDENCE_RULE + SESSION_ATTRIBUTION + (
     "monitoring, including network-device defenses, when the observed sequence supports impairment. "
     "Use TA0005 for evidenced concealment or cleanup. A crash or diagnostic artifact alone is not "
     "TA0009 without evidence of acquiring targeted data. Audit each action for its purpose in the session "
-    "and use a separate node when events support different tactics. Exclude routine development "
+    "and use a separate node when events support different tactics. Split a candidate with several steps "
+    "using drop_ids and add. Put the most direct physical evidence for each tactic first. Exclude routine development "
     "commands seen in multiple sessions (image_sessions > 1). Every candidate requires a decision. "
     "Output short JSON only. "
     'Return {"keep":[{"cid":"c1","tactic_ids":["TA0002"],"drop_ids":[]}],'
@@ -88,8 +93,14 @@ TOOL_RESULT_CHARS = 8000
 EXPLORER_MESSAGE_BYTES = 36000
 MODES = ("around", "session", "process_tree", "host_activity", "rare_sessions")
 INITIAL_CONTEXT_ROWS = 32
-VERIFIER_PACKET_BYTES = 18000
+VERIFIER_PACKET_BYTES = 28000
+VERIFIER_ANCHOR_BYTES = 3500
+VERIFIER_CANDIDATE_BYTES = 16000
+VERIFIER_STORY_BYTES = 8000
+VERIFIER_SESSION_BYTES = 6000
+VERIFIER_RETRY_SECONDS = 120
 FINAL_EXPLORER_SECONDS = 20
+MAX_LEADS = 3
 
 TOOL = {
     "type": "function",
@@ -370,21 +381,26 @@ def triage_cluster(cluster, strong_ids):
 
 
 def shrink_verifier(packet, shown):
-    limit = int(.6 * len(render(packet).encode("utf-8")))
+    limit = min(int(.6 * VERIFIER_PACKET_BYTES), int(.6 * len(render(packet).encode("utf-8"))))
     reduced = {key: [] for key in packet}
     reduced['records'] = {}
     visible = {}
-    def add(bucket,item,ids):
+    def add(bucket,item,ids, ceiling=limit):
         added = {i:packet['records'][i] for i in ids if i in packet['records'] and i not in reduced['records']}
         reduced['records'].update(added)
         reduced[bucket].append(item)
-        if len(render(reduced).encode("utf-8")) <= limit:
+        if len(render(reduced).encode("utf-8")) <= ceiling:
             visible.update((i,shown[i]) for i in ids if i in shown)
             return True
         reduced[bucket].pop()
         for i in added:
             del reduced['records'][i]
         return False
+    for item in packet.get('confirmed_anchors',[]):
+        add('confirmed_anchors',item,[item['log_id']])
+    candidate_ceiling = min(limit, max(len(render(reduced).encode("utf-8")), int(limit * .65)))
+    for item in packet['candidate_nodes']:
+        add('candidate_nodes', item, item['supporting_log_ids'], candidate_ceiling)
     for story in packet.get('storylines',[]):
         view = dict(story,nodes=list(story['nodes']))
         while view['nodes']:
@@ -393,17 +409,13 @@ def shrink_verifier(packet, shown):
                 break
             removed = view['nodes'].pop()['log_id']
             view['edges'] = [e for e in view['edges'] if removed not in e[:2]]
-    for item in sorted(packet['candidate_nodes'],key=lambda n:n['confidence']!='high'):
-        add('candidate_nodes',item,item['supporting_log_ids'])
-    for item in packet.get('confirmed_anchors',[]):
-        add('confirmed_anchors',item,[item['log_id']])
     for item in packet.get('rare_sessions',[]):
         add('rare_sessions',item,item['rows'])
     return reduced,visible
 
 
 class APTHunterAgent:
-    def __init__(self, engine, gateway, budget, max_steps=6, graph=None, storylines=None):
+    def __init__(self, engine, gateway, budget, max_steps=5, graph=None, storylines=None):
         self.engine, self.gateway, self.budget = engine, gateway, budget
         self.max_steps = min(8, max(1, max_steps))
         self.graph, self.storylines = graph, storylines or []
@@ -675,7 +687,7 @@ class APTHunterAgent:
                 add_rows([self.engine.context(row, limit=4)], INITIAL_CONTEXT_ROWS)
         return list(context.values()), rare_sessions
 
-    def _story_views(self, capacity):
+    def _story_views(self, capacity, *, concise=False):
         views = []
         categories = {s.category for s in self.storylines}
         remaining = set(categories)
@@ -683,6 +695,13 @@ class APTHunterAgent:
             first = story.category in remaining
             ceiling = capacity - (len(remaining)-int(first)) * (capacity // max(1,len(categories)))
             view = self.graph.describe(story)
+            if concise:
+                for node in view['nodes']:
+                    node.pop('source_type', None)
+                    node['ts'] = round(node['ts'], 1)
+                    for field, limit in (('command', 80), ('image', 64), ('target', 72)):
+                        if field in node:
+                            node[field] = node[field][-limit:] if field != 'command' else node[field][:limit]
             while view['nodes'] and len(render([*views,view]).encode("utf-8")) > ceiling:
                 removed = view['nodes'].pop()['log_id']
                 view['edges'] = [e for e in view['edges'] if removed not in e[:2]]
@@ -730,7 +749,7 @@ class APTHunterAgent:
         if raw is None:
             raise ValueError("Missing triage leads")
         leads, used, lead_ids = [], set(), set()
-        for item in raw[:4]:
+        for item in raw[:MAX_LEADS]:
             if not isinstance(item, dict):
                 continue
             lead_id, ids, focus = item.get("lead_id"), item.get("anchor_ids"), item.get("focus")
@@ -754,12 +773,12 @@ class APTHunterAgent:
         confirmed_hosts = {a.row.canonical_host for group in confirmed for a in group
                            if a.row.log_id in strong_ids}
         other = sorted(
-            (group for group in clusters if group not in confirmed and max(a.score for a in group) >= 7
-             and any(a.row.canonical_host not in confirmed_hosts and a.score >= 7 for a in group)),
+            (group for group in clusters if group not in confirmed
+             and any(a.row.canonical_host not in confirmed_hosts and a.score >= 6 for a in group)),
             key=lambda group: -max(a.score for a in group),
         )
         # Keep room for an independent high-scoring host when a strong signal already dominates.
-        selected = [*confirmed[:2], *other, *confirmed[2:]][:4]
+        selected = [*confirmed[:2], *other, *confirmed[2:]][:MAX_LEADS]
         return [Lead(f"lead-{index}", group, "Corroborate the anchor activity and trace connected steps.")
                 for index, group in enumerate(selected, 1)]
 
@@ -779,6 +798,7 @@ class APTHunterAgent:
         ]
         model_hint = None
         retry_final = False
+        stalled_turns = 0
         raw_results = set()
         for step in range(self.max_steps):
             final = (step == self.max_steps - 1 or retry_final
@@ -845,21 +865,18 @@ class APTHunterAgent:
                 else:
                     content = '{"error":"Too many parallel calls; max 4 per turn"}'
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
-            retry_final = len(seen) == previously_seen and not new_raw
+            stalled_turns = stalled_turns + 1 if len(seen) == previously_seen and not new_raw else 0
+            retry_final = stalled_turns >= 2
         self._stage_error("explorer")
         return [], seen
 
     def _verification_packet(self, strong, batches, seen):
-        packet = {"confirmed_anchors": [], "candidate_nodes": [], "records": {}, "rare_sessions": []}
+        packet = {"confirmed_anchors": [], "candidate_nodes": [], "storylines": [],
+                  "rare_sessions": [], "records": {}}
         shown = {}
 
-        if self.graph:
-            packet['storylines'] = self._story_views(5000)
-            for view in packet['storylines']:
-                for node in view['nodes']:
-                    for i in [node['log_id'],*node.get('mirror_ids',())]:
-                        shown[i] = self.graph.rows[i]
-        story_bytes = len(render(packet).encode("utf-8"))
+        def size():
+            return len(render(packet).encode("utf-8"))
 
         def add(bucket, item, rows, ceiling=VERIFIER_PACKET_BYTES):
             added = {row.log_id: row for row in rows if row.log_id not in packet["records"]}
@@ -870,10 +887,10 @@ class APTHunterAgent:
                 if "command" in view:
                     view["command"] = view["command"][:180]
                     view.pop("detail", None)
-                elif len(row.detail) > 96:
-                    view.pop("detail", None)
+                elif "detail" in view:
+                    view["detail"] = view["detail"][:96]
                 packet["records"][log_id] = view
-            if len(render(packet).encode("utf-8")) <= min(ceiling,VERIFIER_PACKET_BYTES):
+            if size() <= min(ceiling, VERIFIER_PACKET_BYTES):
                 shown.update(added)
                 return True
             packet[bucket].pop()
@@ -881,32 +898,54 @@ class APTHunterAgent:
                 del packet["records"][log_id]
             return False
 
-        strong_ids = {alert.row.log_id for alert in strong}
-        linked_ids = incident_record_ids([alert.row for alert in strong], seen)
+        anchor_ceiling = size() + VERIFIER_ANCHOR_BYTES
         for alert in strong:
             row = alert.row
             item = {"log_id": row.log_id, "host": row.canonical_host, "action": row.action,
                     "ts": row.ts, "signals": alert.reasons[:2], "tactic_hints": alert.tactics}
-            if not add("confirmed_anchors", item, [], ceiling=story_bytes + 3200):
-                break
-            shown[row.log_id] = row
+            add("confirmed_anchors", item, [row], ceiling=anchor_ceiling)
+
+        candidate_ceiling = size() + VERIFIER_CANDIDATE_BYTES
+        emitted = set()
+        for confidence in ("high", "medium", "low"):
+            prioritized = [[entry for entry in batch if entry[1].node.confidence == confidence]
+                           for batch in batches]
+            for group in zip_longest(*prioritized):
+                for entry in group:
+                    if entry is None:
+                        continue
+                    lead_id, candidate = entry
+                    node = candidate.node
+                    ids = [log_id for log_id in node.supporting_log_ids if log_id in seen or log_id in shown]
+                    key = frozenset(ids), frozenset(node.tactic_ids)
+                    if not ids or key in emitted:
+                        continue
+                    item = {"cid": f"c{len(packet['candidate_nodes']) + 1}", "lead_id": lead_id,
+                            "supporting_log_ids": ids, "tactic_ids": node.tactic_ids,
+                            "confidence": confidence, "rationale": candidate.rationale[:128]}
+                    if add("candidate_nodes", item, [seen.get(i) or shown[i] for i in ids], candidate_ceiling):
+                        emitted.add(key)
+
+        if self.graph:
+            capacity = min(VERIFIER_STORY_BYTES, VERIFIER_PACKET_BYTES - size())
+            packet['storylines'] = self._story_views(capacity, concise=True)
+            for view in packet['storylines']:
+                for node in view['nodes']:
+                    for log_id in [node['log_id'], *node.get('mirror_ids', ())]:
+                        shown[log_id] = self.graph.rows[log_id]
 
         hosts = {}
-        for alert in strong:
-            row = alert.row
+        suspicious = [alert.row for alert in strong]
+        suspicious.extend(shown[log_id] for item in packet["candidate_nodes"] if item["confidence"] == "high"
+                          for log_id in item["supporting_log_ids"])
+        if self.graph:
+            suspicious.extend(self.graph.rows[story.ids[0]] for story in self.storylines[:4]
+                              if story.ids and (self.graph.novel_images(story.ids) >= 2
+                              or any(self.graph.alerts[i].score >= 6 for i in story.ids if i in self.graph.alerts)))
+        for row in suspicious:
             if row.ts is not None and row.canonical_host and not row.source_type.startswith("zeek_"):
                 hosts.setdefault(row.canonical_host, row)
-        if not hosts:
-            for row in seen.values():
-                if row.ts is not None and row.canonical_host and not row.source_type.startswith('zeek_'):
-                    hosts.setdefault(row.canonical_host, row)
-            if self.graph:
-                for story in self.storylines[:3]:
-                    for log_id in story.ids:
-                        row = self.graph.rows[log_id]
-                        if row.canonical_host and not row.source_type.startswith('zeek_'):
-                            hosts.setdefault(row.canonical_host, row)
-                            break
+        session_ceiling = size() + VERIFIER_SESSION_BYTES
         for host, row in list(hosts.items())[:3]:
             if self.budget.remaining_time(True) < 40:
                 break
@@ -922,36 +961,60 @@ class APTHunterAgent:
                         item.setdefault("row_meta", {})[record.log_id] = [meta["image_sessions"], meta["image_total"]]
                 if item.get("row_meta"):
                     item["row_meta_fields"] = ["image_sessions", "image_total"]
-                add("rare_sessions", item, rows, ceiling=12500 if any(batches) else VERIFIER_PACKET_BYTES)
-
-        emitted = set()
-        for group in zip_longest(*batches):
-            for entry in group:
-                if entry is None:
-                    continue
-                lead_id, candidate = entry
-                node = candidate.node
-                ids = [log_id for log_id in node.supporting_log_ids if log_id in linked_ids or log_id in shown]
-                if set(ids) <= strong_ids:
-                    continue
-                key = frozenset(ids), frozenset(node.tactic_ids), node.confidence
-                if key in emitted:
-                    continue
-                emitted.add(key)
-                add("candidate_nodes", {"cid": f"c{len(packet['candidate_nodes']) + 1}",
-                                        "lead_id": lead_id, "supporting_log_ids": ids,
-                                        "tactic_ids": node.tactic_ids, "confidence": node.confidence,
-                                        "rationale": candidate.rationale[:128]},
-                    [seen.get(log_id) or shown[log_id] for log_id in ids])
+                add("rare_sessions", item, rows, ceiling=session_ceiling)
 
         return packet, shown
+
+    def _corroborated_verdict(self, verdict, strong_ids):
+        if not self.graph or not verdict:
+            return verdict
+        ids = {i for node in verdict for i in node.supporting_log_ids}
+        graph = self.graph
+        records = {i: graph.rows[i] for i in ids if i in graph.rows}
+        causal = {i for log_id in records for a, b, kind in graph.edges.get(log_id, ())
+                  if a in ids and b in ids and kind in STRONG_EDGES for i in (a, b)}
+        if not causal:
+            return verdict
+        # A proven artifact chain does not establish separate incidents or attribute nearby
+        # network and authentication telemetry. Require their own direct link or anomaly.
+        hosts = {records[i].canonical_host for i in causal if records[i].canonical_host}
+        weak_actions = ENTRY | NETWORK_ACTIONS | {"priv_login", "login_failed", "share"}
+        anomalous = {i for i in records if i in graph.alerts and graph.alerts[i].score >= 8}
+        supported = (causal | strong_ids | anomalous |
+                     {i for i, row in records.items() if row.canonical_host in hosts and row.action not in weak_actions})
+        seeds = supported.copy()
+        direct = STRONG_EDGES | {"process", "effect", "termination", "write_read", "command_file_ref"}
+        for log_id, row in records.items():
+            if log_id in supported:
+                continue
+            if row.action in ENTRY and initial_access_record(row) and any(
+                    row.canonical_host == records[i].canonical_host and 0 <= records[i].ts - row.ts <= 120
+                    for i in causal):
+                supported.add(log_id)
+                continue
+            for a, b, kind in graph.edges.get(log_id, ()):
+                other = b if log_id == a else a
+                if other not in seeds or other not in records:
+                    continue
+                if ((row.action in ENTRY and a == log_id and kind in {"session", "session_user_window"})
+                        or (row.action in NETWORK_ACTIONS and b == log_id and kind == "effect")
+                        or (row.action == "share" and kind == "lateral")
+                        or (row.action not in weak_actions and kind in direct)):
+                    supported.add(log_id)
+                    break
+        supported_network = {i for i in supported if i in records and records[i].action in NETWORK_ACTIONS}
+        supported.update(i for i, row in records.items() if row.action in NETWORK_ACTIONS and any(
+            kind == "observation" and (a in supported_network or b in supported_network)
+            for a, b, kind in graph.edges.get(i, ())))
+        return [EvidenceNode(kept, node.tactic_ids, node.confidence) for node in verdict
+                if (kept := [i for i in node.supporting_log_ids if i in supported])]
 
     def run(self, alerts, strong):
         strong_ids = {alert.row.log_id for alert in strong}
         clusters = cluster_alerts(alerts, max_clusters=8, strong_ids=strong_ids, diversify=True)
-        high_structure = bool(self.graph and (
+        high_structure = any(a.score >= 6 for a in alerts) or bool(self.graph and (
             any(k in {'write_exec','cross_pid_write_load','writable_sideload'} for _,_,k in self.graph._edge_set)
-            or getattr(self.graph,'high_lateral',set()) or any(a.score>=8 for a in alerts)
+            or getattr(self.graph,'high_lateral',set())
             or any(self.graph.novel_images(s.ids)>=2 for s in self.storylines)))
         self.gateway.reserve_verifier(self.budget)
         if not self.budget.remaining_time(True):
@@ -962,6 +1025,8 @@ class APTHunterAgent:
                 leads = self._triage(alerts, clusters, strong_ids)
             except (TimeoutError, ValueError):
                 self._stage_error("triage")
+                leads = []
+            if not leads and (high_structure or strong_ids):
                 leads = self._fallback_leads(clusters, strong_ids)
                 if not leads and self.graph:
                     for story in self.storylines[:2]:
@@ -972,7 +1037,6 @@ class APTHunterAgent:
         if not leads and not strong_ids:
             return []
         seen, batches = {}, []
-        lead_scores = {lead.lead_id: max(a.score for a in lead.anchors) for lead in leads}
 
         def explore(lead):
             try:
@@ -989,18 +1053,28 @@ class APTHunterAgent:
         with self._stage("verifier"):
             try:
                 packet, shown = self._verification_packet(strong, batches, seen)
+                reduced, reduced_shown = shrink_verifier(packet, shown)
                 verdict = None
-                for attempt in range(2):
+                for attempt in range(min(2, len(self.gateway.routes["strong"]))):
                     if not self.budget.remaining_time(True):
                         break
                     if attempt:
-                        packet, shown = shrink_verifier(packet,shown)
+                        packet, shown = reduced, reduced_shown
+                    before = self.budget.counters.truncated
                     try:
                         with self._request_window(VERIFIER_SECONDS):
                             answer = self.gateway.complete(
                                 [{"role":"system","content":VERIFIER},{"role":"user","content":render(packet)}],
-                                [],self.budget,tier="strong",json_mode=True,stage="verifier",single_attempt=True,
-                                model_hint=min(1,len(self.gateway.routes["strong"])-1) if attempt else None)
+                                [], self.budget, tier="strong", json_mode=True, stage="verifier", model_limit=1,
+                                single_attempt=bool(attempt), effort="none" if attempt else None,
+                                truncation_retry_seconds=VERIFIER_RETRY_SECONDS if not attempt else None,
+                                truncation_retry_messages=[
+                                    {"role": "system", "content": VERIFIER},
+                                    {"role": "user", "content": render(reduced)},
+                                ] if not attempt else None,
+                                model_hint=min(1, len(self.gateway.routes["strong"]) - 1) if attempt else None)
+                        if self.budget.counters.truncated > before:
+                            packet, shown = reduced, reduced_shown
                         verdict = read_verdict(answer[1].get("content"),packet,shown) if answer else None
                     except (TimeoutError,ValueError):
                         verdict = None
@@ -1019,19 +1093,33 @@ class APTHunterAgent:
                                 audit = self.gateway.complete(audit_messages, [], self.budget,
                                     model_hint=1 if len(self.gateway.routes['strong']) > 1 else 0,
                                     tier="strong", json_mode=True, stage="audit",
+                                    truncation_retry_seconds=STRONG_REQUEST_SECONDS,
                                     effort="medium" if len(self.gateway.routes['strong']) == 1 else None)
                             revised = read_verdict(audit[1].get("content"), packet, shown) if audit else None
-                            if revised is not None:
+                            def evidence_pairs(nodes):
+                                return {(log_id, tactic) for node in nodes for log_id in node.supporting_log_ids
+                                        for tactic in node.tactic_ids}
+
+                            if revised is not None and (not verdict or evidence_pairs(revised) > evidence_pairs(verdict)):
                                 verdict = revised
                         except Exception:
                             self._stage_error("audit")
-                    return verdict
+                    return self._corroborated_verdict(verdict, strong_ids)
             except Exception:
                 # The rule checkpoint and previously parsed candidates survive a failed verifier.
                 pass
             self._stage_error("verifier")
-        if strong_ids:
+        if not self.graph or strong_ids:
             return []
-        eligible = [batch for batch in batches if any(candidate.node.confidence == "high" for _, candidate in batch)]
-        best = max(eligible, key=lambda batch: lead_scores[batch[0][0]], default=[])
-        return [candidate.node for _, candidate in best if candidate.node.confidence == "high"]
+        # In a gateway failure, require a rare, direct causal edge and a high-scoring behavioral alert.
+        supported = []
+        for batch in batches:
+            high = [candidate.node for _, candidate in batch if candidate.node.confidence == "high"]
+            ids = {i for node in high for i in node.supporting_log_ids}
+            endpoints = {i for log_id in ids for a, b, kind in self.graph.edges.get(log_id, ())
+                         if a in ids and b in ids and kind in STRONG_EDGES
+                         and any(self.graph.alerts[j].score >= 6 for j in (a, b) if j in self.graph.alerts)
+                         for i in (a, b)}
+            supported.extend(EvidenceNode(kept, node.tactic_ids, node.confidence) for node in high
+                             if (kept := [i for i in node.supporting_log_ids if i in endpoints]))
+        return supported[:12]
