@@ -7,7 +7,7 @@ import sys
 
 from .corroboration import NETWORK_ACTIONS, account, expand, unique_termination
 from .detection import WEB_ATTACK, basename, path
-from .log_engine import INVALID_LOGON_IDS, ROUTINE_DEV_BINS, session_bootstrap
+from .log_engine import INVALID_LOGON_IDS, ROUTINE_DEV_BINS, SYSTEM_ACCOUNTS, session_bootstrap
 from .prediction import EvidenceNode
 from .provenance import STRONG_EDGES
 
@@ -18,6 +18,8 @@ LOGIN = {"login", "session_open"}
 ARGUMENT = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""")
 OPTION = re.compile(r"^(--?[a-z][\w-]*|/[a-z][\w-]*)(?:[=:].*)?$", re.I)
 INTERACTIVE = re.compile(r"\bLogonType=(?:2|10|11)\b", re.I)
+ABSOLUTE_IMAGE = re.compile(r"^(?:[a-z]:)?/")
+SYSTEM_IMAGE = re.compile(r"^(?:/(?:usr/)?s?bin/|[a-z]:/windows/system32/)")
 
 
 def session_keys(row):
@@ -25,15 +27,46 @@ def session_keys(row):
             for value in (row.session_id, row.logon_id) if value not in INVALID_LOGON_IDS}
 
 
-def novel_groups(graph):
+def novel_groups(graph, strong_ids=frozenset()):
     groups = defaultdict(set)
     for log_id, key in graph.session_keys.items():
         row = graph.rows[log_id]
         if (row.action == "create" and graph.rarity[log_id][1] == 1
                 and basename(row.image).removesuffix(".exe") not in ROUTINE_DEV_BINS):
             groups[key].add(log_id)
-    return {key: ids for key, ids in groups.items()
-            if len({path(graph.rows[i].image) for i in ids}) >= 2}
+
+    corroborated_ids = set(strong_ids)
+    corroborated_ids.update(i for a, b, kind in graph._edge_set if kind in STRONG_EDGES for i in (a, b))
+    network = []
+    for i, alert in graph.alerts.items():
+        if alert.score >= 6:
+            corroborated_ids.add(i)
+            if i in graph.rows and alert.row.action in NETWORK_ACTIONS:
+                network.append(i)
+    # Observation edges include tuple matches as well as linked network and file UIDs.
+    # Follow sensor-side records (e.g. a certificate through its connection) to endpoint logs.
+    visited = set(network)
+    while network:
+        i = network.pop()
+        if not graph.rows[i].source_type.startswith("zeek_"):
+            continue
+        for a, b, kind in graph.edges.get(i, ()):
+            other = b if a == i else a
+            if kind == "observation" and other not in visited and graph.rows[other].action in NETWORK_ACTIONS:
+                visited.add(other)
+                network.append(other)
+    corroborated_ids.update(visited)
+    hosts = {graph.rows[i].canonical_host for i in corroborated_ids if i in graph.rows
+             and not graph.rows[i].source_type.startswith("zeek_")}
+
+    eligible = {}
+    for key, ids in groups.items():
+        images = {path(graph.rows[i].image) for i in ids}
+        unusual_path = any(ABSOLUTE_IMAGE.match(image) and not SYSTEM_IMAGE.match(image) for image in images)
+        if len(images) >= 2 and (key[0] in hosts or (len(images) >= 3 and (
+                unusual_path or any(i in graph.alerts and graph.alerts[i].score >= 4 for i in ids)))):
+            eligible[key] = ids
+    return eligible
 
 
 def _template(row):
@@ -90,7 +123,7 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
         return []
     rows = graph.rows
     selected = {i for node in nodes for i in node.supporting_log_ids}
-    groups = novel_groups(graph)
+    groups = novel_groups(graph, strong_ids)
     core = set(strong_ids) | set(getattr(graph, "high_lateral", ()))
     core.update(i for ids in groups.values() for i in ids)
     core.update(i for a, b, kind in graph._edge_set if kind in ARTIFACT_EDGES for i in (a, b))
@@ -166,12 +199,13 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), fallback=False, che
                         for start in bootstrap[key]:
                             if 0 <= start.ts - entry.ts <= 10:
                                 append([start.log_id], ["TA0002"])
-        if row.action == "create" and account(row.user):
-            preceding = [entry for entry in starts[row.canonical_host, account(row.user)]
+        user = account(row.user)
+        if row.action == "create" and user not in SYSTEM_ACCOUNTS:
+            preceding = [entry for entry in starts[row.canonical_host, user]
                          if 0 <= row.ts - entry.ts <= 120]
             if preceding:
                 entry = max(preceding, key=lambda item: (item.ts, item.log_id))
-                append([entry.log_id], ["TA0001"])
+                append([entry.log_id], node.tactic_ids[:1])
 
     for node in result:
         ids = node.supporting_log_ids

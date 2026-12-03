@@ -14,10 +14,10 @@ from unittest.mock import patch
 
 import httpx
 
-from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, compact_history,
+from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, TACTIC_LABELER, compact_history,
                                     incident_record_ids, message_bytes, read_nodes, read_short_verdict,
-                                    reconcile_votes, render, short_packet)
-from submission_agent.closure import resolve
+                                    reconcile_votes, render, short_packet, shrink_verifier)
+from submission_agent.closure import novel_groups, resolve
 from submission_agent.corroboration import expand, same_action, unique_termination
 from submission_agent.detection import Alert, evaluate
 from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, parse_models
@@ -72,6 +72,30 @@ class V10RegressionTests(TestCase):
         self.assertEqual(result[0], 1)
         self.assertEqual([(body["model"], body["reasoning_effort"], body["messages"]) for body in requests],
                          [("glm-5.3", "low", program), ("hy4", "none", program)])
+
+    def test_failure_charges_only_for_potentially_billed_requests(self):
+        request = httpx.Request("POST", "http://localhost")
+        for failure, estimate in ((429, 0), (503, 1024), (408, 1024),
+                                  (httpx.ConnectError("refused"), 0),
+                                  (httpx.ConnectTimeout("connect"), 0),
+                                  (httpx.ReadTimeout("read"), 1024),
+                                  (TimeoutError(), 1024), (ValueError(), 0)):
+            with self.subTest(failure=failure):
+                error = (httpx.HTTPStatusError("fixture", request=request,
+                         response=httpx.Response(failure, request=request))
+                         if isinstance(failure, int) else failure)
+                gateway = Gateway("http://localhost", "test", parse_models("glm-5.3"))
+                pool = BudgetPool()
+                budget = pool.allocate(1)
+                with patch.object(gateway, "send", side_effect=error), patch.object(budget, "charge",
+                                                                                  wraps=budget.charge) as charge:
+                    self.assertIsNone(gateway.complete([], [], budget, tier="verdict", stage="verifier",
+                                                       output_tokens=8192, single_attempt=True))
+                self.assertEqual(charge.call_count, int(bool(estimate)))
+                self.assertEqual(budget.counters.estimated_completion, estimate)
+                self.assertEqual(budget.counters.failed_requests, 1)
+                self.assertEqual(bool(pool.spent), bool(estimate))
+                self.assertEqual(pool.in_flight, 0)
 
     def test_default_injection_is_off_and_local_switch_only_injects_once(self):
         for env, expected in (
@@ -169,6 +193,7 @@ class V10RegressionTests(TestCase):
             row("late-shell", "ecar", ts=21, action="create", image="/bin/bash", pid="14", **identity),
             row("fresh-a", "ecar", ts=26, action="create", image="/opt/unique-a", **identity),
             row("fresh-b", "ecar", ts=27, action="create", image="/opt/unique-b", **identity),
+            row("fresh-c", "ecar", ts=28, action="create", image="/opt/unique-c", **identity),
             row("login-121", "security", ts=179, action="login", user="test", detail="LogonType=10"),
             row("login-120", "security", ts=180, action="login", user="test", detail="LogonType=2"),
             row("login-network", "security", ts=250, action="login", user="test", detail="LogonType=3"),
@@ -177,9 +202,74 @@ class V10RegressionTests(TestCase):
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(record) for record in events])
             graph = ProvenanceGraph(engine, [])
-            result = resolve(graph, [self.node("fresh-a"), self.node("malicious")], {"malicious"})
+            result = resolve(graph, [self.node("fresh-a"), self.node("malicious", tactics=("TA0005", "TA0002"))],
+                             {"malicious"})
         self.assertEqual({i for node in result for i in node.supporting_log_ids},
                          {"fresh-a", "entry", "manager", "shell", "shell-stop", "malicious", "login-120"})
+        self.assertEqual(next(n.tactic_ids for n in result if "login-120" in n.supporting_log_ids), ["TA0005"])
+
+    def test_preceding_login_is_not_inferred_for_system_accounts(self):
+        login = row("entry", "syslog", ts=10, action="session_open", user="root")
+        process = row("background", "ecar", ts=130, action="create", image="/opt/job", user="local\\ROOT")
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in (login, process)])
+            graph = ProvenanceGraph(engine, [])
+            result = resolve(graph, [self.node("background")], {"background"})
+        self.assertEqual([i for node in result for i in node.supporting_log_ids], ["background"])
+
+    def test_novel_sessions_need_independent_host_or_session_evidence(self):
+        normal = [
+            row("normal-a", "ecar", ts=10, action="create", image="/usr/bin/app-a",
+                session_id="normal", user="operator"),
+            row("normal-b", "ecar", ts=11, action="create", image="/usr/bin/app-b",
+                session_id="normal", user="operator"),
+        ]
+        unusual = [replace(normal[0], log_id=f"unusual-{i}", canonical_host="other.lab",
+                           session_id="unusual", image=f"/opt/task-{i}") for i in range(3)]
+        endpoint = dict(src_ip="192.0.2.2", src_port="1234", dst_ip="198.51.100.2", dst_port="443")
+        flow = row("flow", "ecar", ts=15, action="flow", **endpoint)
+        tls = replace(row("tls", "zeek_ssl", ts=16, action="ssl", file_links=["cert-uid"], **endpoint),
+                      canonical_host="sensor.lab")
+        cert = replace(row("certificate", "zeek_x509", ts=17, action="x509", file_uid="cert-uid"),
+                       canonical_host="sensor.lab")
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in [*normal, *unusual, flow, tls, cert]])
+            graph = ProvenanceGraph(engine, [])
+            self.assertEqual(list(novel_groups(graph).values()), [{r.log_id for r in unusual}])
+            self.assertEqual(resolve(graph, [self.node("normal-a")], set(), fallback=True), [])
+            graph.alerts[cert.log_id] = Alert(cert, 6, (), ())
+            self.assertIn({"normal-a", "normal-b"}, novel_groups(graph).values())
+            result = resolve(graph, [self.node("normal-a")], set(), fallback=True)
+            self.assertEqual([i for node in result for i in node.supporting_log_ids], ["normal-a"])
+
+    def test_fallback_labels_tactics_only_with_live_gateway_time_and_budget(self):
+        process = row("primary", "ecar", ts=10, action="create", image="/opt/program")
+        alert = Alert(process, 8, ("TA0002",), ())
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(process)])
+            graph = ProvenanceGraph(engine, [alert])
+            for success, seconds, cap, should_label in ((True, 100, 3, True), (False, 100, 3, False),
+                                                        (True, 10, 3, False), (True, 100, 0, False)):
+                with self.subTest(success=success, seconds=seconds, cap=cap):
+                    budget = BudgetPool(cap=cap, seconds=seconds).allocate(1)
+                    budget.counters.calls = 1
+                    budget.counters.failed_requests = int(not success)
+                    if not cap:
+                        budget.spent = .01
+                    gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+                    agent = APTHunterAgent(engine, gateway, budget, graph=graph)
+                    node = self.node("primary")
+                    with patch.object(agent, "_triage", return_value=[]), \
+                         patch.object(agent, "_fallback_leads", return_value=[]), \
+                         patch.object(agent, "_decide", return_value=(None, set())), \
+                         patch.object(gateway, "complete", return_value=(0, {"content": render({
+                             "c1": {"primary": "TA0005"}})})) as complete:
+                        result = agent.run([alert], [alert], retained=[node])
+                    self.assertEqual(complete.call_count, int(should_label))
+                    self.assertEqual(result[0].tactic_ids, ["TA0005" if should_label else "TA0002"])
+                    if should_label:
+                        self.assertIn("Use TA0003 only when logs directly show", TACTIC_LABELER)
+                        self.assertEqual(complete.call_args.args[0][0]["content"], TACTIC_LABELER)
 
     def test_write_exec_closure_periodic_siblings_and_cross_host_link(self):
         write = row("write", "ecar", ts=19, action="file_write", target="/opt/program")
@@ -1347,9 +1437,41 @@ class BudgetTests(TestCase):
         self.assertEqual(read_short_verdict(render(verdict), wire, aliases, {"pr-entry": ("TA0001",)}),
                          [EvidenceNode(["pr-one"], ["TA0002"], "high"),
                           EvidenceNode(["pr-entry"], ["TA0001"], "high")])
-        for invalid in ({"keep": ["c9"]}, {"keep": ["c1"], "drop_ids": {"c1": ["n3"]}},
-                        {"add": [["pr-one"]]}, {"add": [["n9"]]}, {"keep": 17}):
-            self.assertIsNone(read_short_verdict(render(invalid), wire, aliases, {}))
+        dirty = {"keep": ["invalid", {}, "c1", "n2", "c1"],
+                 "drop_ids": {"c1": ["n2", "n3", []], "invalid": ["n1"]},
+                 "add": [None, {"supporting_log_ids": ["n3", 36, "pr-unknown"]},
+                         ["n36"], ["pr-entry"]], "notes": "extra"}
+        self.assertEqual([n.supporting_log_ids for n in read_short_verdict(render(dirty), wire, aliases, {})],
+                         [["pr-one"], ["pr-entry"], ["pr-noise"]])
+        self.assertEqual([n.supporting_log_ids for n in read_short_verdict(
+            render({"keep": 17, "add": ["n3", False, "pr-one", "n99"]}), wire, aliases, {})],
+            [["pr-entry", "pr-one"]])
+        self.assertEqual(read_short_verdict('{"add":[["n9"]]}', wire, aliases, {}), [])
+        for invalid in ("invalid", "[]", '{"notes":"extra"}', '{"keep":17,"add":{}}'):
+            self.assertIsNone(read_short_verdict(invalid, wire, aliases, {}))
+
+    def test_full_and_reduced_verifier_packets_alias_all_visible_evidence(self):
+        packet = {
+            "confirmed_anchors": [{"log_id": "pr-anchor"}],
+            "candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["pr-candidate"]}],
+            "storylines": [{"nodes": [{"log_id": "pr-story", "mirror_ids": ["pr-mirror"]}],
+                            "edges": []}],
+            "rare_sessions": [{"rows": ["pr-entry"], "bootstrap_ids": ["pr-entry"],
+                               "row_meta": {"pr-entry": [1, 1]}}],
+            "records": {"pr-anchor": {}, "pr-candidate": {}, "pr-entry": {}},
+        }
+        shown = dict.fromkeys(["pr-anchor", "pr-candidate", "pr-story", "pr-mirror", "pr-entry"])
+        padding_id = "pr-padding"
+        # Force the reducer to drop a large record after keeping all four evidence buckets.
+        packet["rare_sessions"].append({"rows": [padding_id]})
+        packet["records"][padding_id] = {"command": "x" * 3000}
+        shown[padding_id] = None
+        reduced, visible = shrink_verifier(packet, shown)
+        self.assertEqual(set(visible), shown.keys() - {padding_id})
+        for body, ids in ((packet, shown), (reduced, visible)):
+            wire, aliases = short_packet(body, ids)
+            self.assertNotIn("pr-", render(wire))
+            self.assertEqual(set(aliases.values()), set(ids))
 
     def test_compaction_retains_recent_results_and_citable_ids(self):
         messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "initial"}]

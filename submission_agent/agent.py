@@ -77,7 +77,10 @@ TACTIC_LABELER = (
     "Give each node one required primary tactic. Add at most one secondary tactic when its direct behavior "
     "demonstrates an independently supported purpose. Label different steps by their own purpose. "
     "Use adjacent nodes for context. Avoid inferred or merely possible behavior. "
-    "Persistence requires a mechanism maintaining access. Collection requires targeted acquisition. "
+    "Use TA0003 only when logs directly show a persistence mechanism, such as a startup item, service creation, "
+    "scheduled task, account or SSH key change, registry Run key, or WMI subscription. Ordinary script writes "
+    "or execution and DLL side-loading support TA0002 or TA0005 as appropriate. They do not establish TA0003. "
+    "Collection requires targeted acquisition. "
     "Command and Control requires communication evidence. Defense Impairment requires an identified security control. "
     'Return JSON only, keyed by node: {"c1":{"primary":"TA0002","secondary":"TA0005"}}. '
     + TACTICS + " Definitions: "
@@ -246,29 +249,45 @@ def short_packet(packet, shown):
 
 def read_short_verdict(content, packet, aliases, hints):
     raw = _extract_json(content) if isinstance(content, str) else None
-    if not isinstance(raw, dict) or not raw or raw.keys() - {"keep", "drop_ids", "add"}:
+    if not isinstance(raw, dict) or not raw.keys() & {"keep", "drop_ids", "add"}:
         return None
-    keep, drops, add = raw.get("keep", []), raw.get("drop_ids", {}), raw.get("add", [])
-    if not isinstance(keep, list) or not isinstance(drops, dict) or not isinstance(add, list):
+    keep, drops, add = raw.get("keep"), raw.get("drop_ids"), raw.get("add")
+    if not (isinstance(keep, list) or isinstance(add, list) or
+            ("keep" not in raw and "add" not in raw and isinstance(drops, dict))):
         return None
     candidates = {node["cid"]: node for node in packet["candidate_nodes"]}
-    if any(not isinstance(cid, str) or cid not in candidates for cid in keep) or drops.keys() - set(keep):
-        return None
+    shown = {**{log_id: log_id for log_id in aliases.values()}, **aliases}
+    references = list(dict.fromkeys(i for i in keep if isinstance(i, str))) if isinstance(keep, list) else []
+    kept = [i for i in references if i in candidates][:60]
+    misplaced = ([i] for i in references if i not in candidates and i in shown)
+    drops = drops if isinstance(drops, dict) else {}
     nodes = []
-    for cid in dict.fromkeys(keep[:60]):
+    for cid in kept:
         item = candidates[cid]
-        ids, omit = item["supporting_log_ids"], drops.get(cid, [])
-        if not isinstance(omit, list) or any(not isinstance(i, str) or i not in ids for i in omit):
-            return None
-        if retained := [aliases[i] for i in ids if i not in omit]:
+        omit = drops.get(cid)
+        omitted = {shown[i] for i in omit if isinstance(i, str) and i in shown} if isinstance(omit, list) else set()
+        if retained := [aliases[i] for i in item["supporting_log_ids"] if aliases[i] not in omitted]:
             nodes.append(EvidenceNode(retained, list(item["tactic_ids"]), "high"))
-    for group in add[:48]:
-        if not isinstance(group, list) or not 1 <= len(group) <= 12 or any(
-                not isinstance(i, str) or i not in aliases for i in group):
-            return None
-        ids = list(dict.fromkeys(aliases[i] for i in group))
+    groups = []
+    if isinstance(add, list):
+        flat = [i for i in add if isinstance(i, str)]
+        groups = [item.get("supporting_log_ids") if isinstance(item, dict) else item
+                  for item in add if isinstance(item, (list, dict))]
+        if flat:
+            groups.insert(0, flat)
+    added = set()
+    for group in (*groups, *misplaced):
+        if not isinstance(group, list):
+            continue
+        ids = list(dict.fromkeys(shown[i] for i in group if isinstance(i, str) and i in shown))[:12]
+        key = frozenset(ids)
+        if not ids or key in added:
+            continue
+        added.add(key)
         tactics = list(dict.fromkeys(t for i in ids for t in hints.get(i, ())))[:2]
         nodes.append(EvidenceNode(ids, tactics, "high"))
+        if len(added) == 48:
+            break
     return nodes
 
 
@@ -787,7 +806,7 @@ class APTHunterAgent:
                       and self.graph.novel_images(story.ids) >= 2), None) if self.graph else None
         reserved = []
         if novel:
-            groups = [ids.intersection(novel.ids) for ids in novel_groups(self.graph).values()]
+            groups = [ids.intersection(novel.ids) for ids in novel_groups(self.graph, strong_ids).values()]
             roots = max(groups, key=len, default=set())
             if roots:
                 members = self.graph.session_keys
@@ -1165,7 +1184,7 @@ class APTHunterAgent:
             verdict = [candidate.node for batch in batches for _, candidate in batch
                        if candidate.node.confidence == "high"]
             covered = {i for node in [*retained, *verdict] for i in node.supporting_log_ids}
-            groups = novel_groups(self.graph)
+            groups = novel_groups(self.graph, strong_ids)
             novel = set().union(*groups.values())
             for story in self.storylines[:4]:
                 edges = {i for a, b, kind in story.edges if kind in ARTIFACT_EDGES or kind == "lateral"
@@ -1185,6 +1204,9 @@ class APTHunterAgent:
         nodes = resolve(self.graph, [*supplements, *verdict], strong_ids | standalone,
                         agreed=agreed, fallback=fallback, check=self.budget.check,
                         preceding_login_ids=preceding_login_ids)
-        if nodes and not fallback and self.budget.remaining_time(True) > 1:
+        remaining = self.budget.remaining_time(True)
+        counters = self.budget.counters
+        if nodes and (remaining > 1 if not fallback else
+                      remaining > 15 and counters.calls > counters.failed_requests and self.budget.admits(0)):
             return self._label_tactics(nodes, shown)
         return nodes

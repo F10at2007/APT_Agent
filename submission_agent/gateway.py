@@ -421,15 +421,16 @@ class Gateway:
                     retry = status in TRANSIENT or status >= 500
                     backoff = retry
                     # A gateway timeout/error can occur after the upstream billed the request.
-                    if status in {408} or status >= 500:
-                        budget.charge(model, reserved_prompt, max_output, False, stats, stage)
+                    if status == 408 or status >= 500:
+                        budget.charge(model, reserved_prompt, min(max_output, 1024), False, stats, stage)
                 except (httpx.RequestError, TimeoutError, ValueError) as error:
                     self._observe_response(0, budget.pool.clock())
                     if isinstance(error, (TimeoutError, httpx.TimeoutException)):
                         budget.count(stats, "timeouts")
                     retry = True
                     backoff = True
-                    budget.charge(model, reserved_prompt, max_output, False, stats, stage)
+                    if isinstance(error, (httpx.ReadTimeout, TimeoutError)):
+                        budget.charge(model, reserved_prompt, min(max_output, 1024), False, stats, stage)
                 else:
                     self._observe_response(200, budget.pool.clock())
                     usage = response.get("usage") if isinstance(response, dict) else None
