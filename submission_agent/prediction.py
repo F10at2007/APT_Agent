@@ -1,5 +1,5 @@
 """Map validated evidence nodes to the two official scoring inputs."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from .attack_taxonomy import valid_tactic
@@ -13,6 +13,7 @@ class EvidenceNode:
     supporting_log_ids: list[str]
     tactic_ids: list[str]
     confidence: str
+    direct_ids: tuple[str, ...] | None = None
 
 
 CONFIDENCE = {"high": 3, "medium": 2, "low": 1}
@@ -119,9 +120,11 @@ def supported_tactics(node, records, c2_signal_ids):
 
 
 def build_prediction(engine, nodes, signal_scores, index_ids, check_deadline=lambda: None,
-                     *, c2_signal_ids=frozenset(), preceding_login_ids=frozenset(), confirmed_tactics=None):
+                     *, c2_signal_ids=frozenset(), preceding_login_ids=frozenset(), confirmed_tactics=None,
+                     closed=False):
     ids = {}
     ranked = {}
+    eligible = set()
     confirmed_tactics = confirmed_tactics or {}
     references = {item for node in nodes for item in node.supporting_log_ids if item in index_ids}
     rows = {row.log_id: row for row in engine.by_ids(references)}
@@ -141,10 +144,10 @@ def build_prediction(engine, nodes, signal_scores, index_ids, check_deadline=lam
             anchor = rows.get(log_id)
             if anchor is None:
                 continue
-            for row in [anchor, *mirrors(anchor)]:
+            for row in [anchor, *([] if closed else mirrors(anchor))]:
                 if row.log_id in index_ids:
                     records[row.log_id] = row
-        for start in list(records.values()):
+        for start in [] if closed else list(records.values()):
             if start.action != "create":
                 continue
             check_deadline()
@@ -154,25 +157,53 @@ def build_prediction(engine, nodes, signal_scores, index_ids, check_deadline=lam
                 for row in [stop, *mirrors(stop)]:
                     if row.log_id in index_ids:
                         records[row.log_id] = row
-        tactics = supported_tactics(node, records.values(), c2_signal_ids)
-        direct_ids = {log_id: position for position, log_id in enumerate(node.supporting_log_ids)}
+        confirmations = {row.log_id: set(confirmed_tactics.get(row.log_id, ())) for row in records.values()}
+        for log_id in confirmations.keys() & c2_signal_ids:
+            confirmations[log_id].add("TA0011")
+        known = set().union(*confirmations.values())
+        tactics = supported_tactics(replace(node, tactic_ids=[*node.tactic_ids, *sorted(known)]),
+                                    records.values(), c2_signal_ids)
+        direct = node.direct_ids if node.direct_ids is not None else node.supporting_log_ids
+        direct_ids = {log_id: position for position, log_id in enumerate(direct)}
+        signature = frozenset(direct) or frozenset(records)
         for row in records.values():
             ids[row.log_id] = None
+            confirmed = confirmations[row.log_id] & tactics
+            eligible.update(confirmed)
             for tactic in tactics:
-                candidates = ranked.setdefault(tactic, {})
+                if node.tactic_ids and tactic == node.tactic_ids[0]:
+                    eligible.add(tactic)
+                candidates = ranked.setdefault(tactic, {}).setdefault(signature, {})
                 rank = (
-                    tactic in confirmed_tactics.get(row.log_id, ()),
+                    tactic in confirmed,
                     CONFIDENCE[node.confidence],
                     tactic == "TA0001" and initial_access_record(row),
-                    row.log_id in direct_ids, DIRECT.get(row.action, 3),
+                    row.action != "terminate", row.log_id in direct_ids, DIRECT.get(row.action, 3),
                     signal_scores.get(row.log_id, 0), -direct_ids.get(row.log_id, 0),
                 )
                 candidates[row.log_id] = max(rank, candidates.get(row.log_id, rank))
+    tactic_ids = {}
+    for tactic, votes in sorted(ranked.items()):
+        if tactic not in eligible and len(votes) < 2:
+            continue
+        ordered = sorted(votes.values(), key=lambda candidates: max(candidates.values()), reverse=True)
+        chosen = {}
+        for candidates in ordered:
+            remaining = candidates.keys() - chosen.keys()
+            if remaining:
+                chosen[max(remaining, key=lambda item: (candidates[item], item))] = None
+            if len(chosen) == 3:
+                break
+        if len(chosen) < 3:
+            ranked_ids = sorted(((rank, item) for candidates in ordered for item, rank in candidates.items()),
+                                reverse=True)
+            for _, item in ranked_ids:
+                chosen[item] = None
+                if len(chosen) == 3:
+                    break
+        tactic_ids[tactic] = list(chosen)
     prediction = {
-        "ta_physical_ids": {
-            tactic: sorted(candidates, key=lambda item: (candidates[item], item), reverse=True)[:3]
-            for tactic, candidates in sorted(ranked.items())
-        },
+        "ta_physical_ids": tactic_ids,
         "physical_id_set": list(ids),
     }
     validate_prediction(prediction, index_ids)

@@ -71,10 +71,14 @@ def cluster_alerts(alerts, max_clusters=2, *, strong_ids=frozenset(), diversify=
     result = []
     deferred = []
     covered = set()
+    had_confirmed = False
     for cluster in sorted(grouped.values(), key=priority, reverse=True):
         ranked = sorted(cluster, key=lambda alert: (alert.row.log_id not in strong_ids, -alert.score,
                                                     alert.row.log_id))
         confirmed = ranked[0].row.log_id in strong_ids
+        if diversify and confirmed and had_confirmed:
+            continue
+        had_confirmed |= confirmed
         if not confirmed and ranked[0].score < 5:
             continue
         chosen = {}

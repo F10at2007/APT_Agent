@@ -15,7 +15,9 @@ from unittest.mock import patch
 import httpx
 
 from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, compact_history,
-                                    incident_record_ids, message_bytes, read_nodes, read_verdict, render)
+                                    incident_record_ids, message_bytes, read_nodes, read_short_verdict,
+                                    reconcile_votes, render, short_packet)
+from submission_agent.closure import resolve
 from submission_agent.corroboration import expand, same_action, unique_termination
 from submission_agent.detection import Alert, evaluate
 from submission_agent.gateway import ALL_EFFORTS, BudgetPool, Gateway, parse_models
@@ -23,11 +25,199 @@ from submission_agent.log_engine import LogEngine, ROW_VALUES
 from submission_agent.orchestrator import cluster_alerts
 from submission_agent.prediction import (EvidenceNode, build_prediction, empty_prediction, supported_tactics,
                                          validate_prediction)
+from submission_agent.provenance import ProvenanceGraph
 from submission_agent.records import HostAliases, LogRecord, file_records, grouped_index, parse, source_type, syslog
 from submission_agent.runner import contest_budget, main
 from submission_agent.signals import PRECEDING_LOGIN, strong_signals
 
 TRAIN = Path(__file__).resolve().parents[1] / "data" / "train"
+
+
+class V10RegressionTests(TestCase):
+    @staticmethod
+    def node(*ids, tactics=("TA0002",)):
+        return EvidenceNode(list(ids), list(tactics), "high")
+
+    def test_two_429_responses_then_success_respect_retry_after_cap(self):
+        waits, requests = [], []
+
+        def send(body, timeout):
+            requests.append(body)
+            if len(requests) == 3:
+                return {"choices": [{"message": {"content": "{}"}}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+            request = httpx.Request("POST", "http://localhost")
+            headers = {"Retry-After": "120"} if len(requests) == 2 else {}
+            raise httpx.HTTPStatusError("limited", request=request,
+                                        response=httpx.Response(429, request=request, headers=headers))
+
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"), send=send,
+                          sleep=waits.append, jitter=lambda low, high: high)
+        budget = BudgetPool().allocate(1)
+        self.assertIsNotNone(gateway.complete([], [], budget, tier="verdict", stage="verifier"))
+        self.assertEqual(waits, [2.6, 15])
+        self.assertEqual(len(requests), 3)
+
+    def test_truncated_thinking_route_switches_to_none_with_full_packet(self):
+        requests = []
+
+        def send(body, timeout):
+            requests.append(body)
+            choice = {"finish_reason": "length"} if len(requests) == 1 else {"message": {"content": "{}"}}
+            return {"choices": [choice], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+        gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4"]'), send=send)
+        program = [{"role": "user", "content": "fixture evidence"}]
+        result = gateway.complete(program, [], BudgetPool().allocate(1), tier="verdict", stage="verifier")
+        self.assertEqual(result[0], 1)
+        self.assertEqual([(body["model"], body["reasoning_effort"], body["messages"]) for body in requests],
+                         [("glm-5.3", "low", program), ("hy4", "none", program)])
+
+    def test_default_injection_is_off_and_local_switch_only_injects_once(self):
+        for env, expected in (
+                ({}, 0),
+                ({"AGENT_LOCAL_INJECT_VERIFIER_429": "1"}, 0),
+                ({"AGENT_LOCAL_INJECT_VERIFIER_429": "1", "ALLOW_CUSTOM_MODEL": "1"}, 1)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                waits, actual = [], []
+
+                def send(body, timeout):
+                    actual.append(body)
+                    return {"choices": [{"message": {"content": "{}"}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+                gateway = Gateway("http://localhost", "test", parse_models("hy4"), send=send, sleep=waits.append)
+                pool = BudgetPool()
+                budgets = [pool.allocate(2), pool.allocate(1)]
+                for budget in budgets:
+                    self.assertIsNotNone(gateway.complete([], [], budget, tier="verdict", stage="verifier"))
+                self.assertEqual(len(actual), 2)
+                self.assertEqual(waits, [2] if expected else [])
+                self.assertEqual(sum(b.counters.injected_429 for b in budgets), expected)
+
+    def test_congestion_limits_shared_scene_slots_and_recovers_after_success(self):
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        for ts in (1, 31, 60):
+            gateway._observe_response(429, ts)
+        self.assertTrue(gateway._congested)
+        pool = BudgetPool()
+        self.assertTrue(gateway._enter(pool.allocate(3), False))
+        self.assertTrue(gateway._enter(pool.allocate(2), False))
+        expired = BudgetPool(seconds=0).allocate(1)
+        self.assertFalse(gateway._enter(expired, False))
+        gateway._leave()
+        gateway._leave()
+        for ts in (61, 62, 63):
+            gateway._observe_response(200, ts)
+        self.assertFalse(gateway._congested)
+
+    def test_vote_resolution_and_budget_gate(self):
+        first = [self.node("a", "b")]
+        second = [self.node("b", "c")]
+        for left, right, expected, agreed in (
+                (first, second, {"a", "b", "c"}, {"b"}),
+                (None, second, {"b", "c"}, set()),
+                (first, None, {"a", "b"}, set()),
+                (None, None, None, set())):
+            result, shared = reconcile_votes(left, right)
+            self.assertEqual(None if result is None else {i for n in result for i in n.supporting_log_ids}, expected)
+            self.assertEqual(shared, agreed)
+        for spent, expected in ((0, 2), (16.5, 1)):
+            budget = BudgetPool(cap=19, scene_count=21, spent=spent).allocate(21)
+            gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4","deepseek-v4.1-flash"]'))
+            self.assertEqual([(m.name, m.effort) for m in gateway.routes["verdict"]],
+                             [("glm-5.3", "low"), ("hy4", "none"), ("deepseek-v4.1-flash", "none")])
+            agent = APTHunterAgent(None, gateway, budget)
+            simultaneous = Barrier(2, timeout=3)
+
+            def send(messages, *args, model_hint, **kwargs):
+                if expected == 2:
+                    simultaneous.wait()
+                return model_hint, {"content": '{"keep":[],"add":[]}'}
+
+            with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}), \
+                    patch.object(gateway, "complete", side_effect=send) as complete:
+                agent._decide({"candidate_nodes": [], "records": {}}, {}, False)
+                self.assertEqual(complete.call_count, expected)
+
+    def test_tactics_require_confirmed_primary_or_two_secondary_nodes(self):
+        rows = [row(f"id-{i}", "ecar", ts=i, action="command") for i in range(6)]
+        nodes = [self.node("id-0", "id-1", "id-2", tactics=("TA0002", "TA0009")),
+                 self.node("id-3", tactics=("TA0002", "TA0007")),
+                 self.node("id-4", tactics=("TA0002", "TA0007")),
+                 self.node("id-5", tactics=("TA0002",))]
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(r) for r in rows])
+            prediction = build_prediction(engine, nodes, {"id-1": 9, "id-0": 8, "id-2": 7},
+                                          {r.log_id for r in rows}, closed=True,
+                                          confirmed_tactics={"id-5": ["TA0112"]})
+        tactics = prediction["ta_physical_ids"]
+        self.assertIn("TA0002", tactics)
+        self.assertNotIn("TA0009", tactics)
+        self.assertEqual(set(tactics["TA0007"]), {"id-3", "id-4"})
+        self.assertIn("TA0112", tactics)
+        self.assertEqual(len(tactics["TA0002"]), 3)
+        self.assertEqual(len(set(tactics["TA0002"]) & {"id-0", "id-1", "id-2"}), 1)
+
+    def test_session_bootstrap_termination_and_preceding_login_boundaries(self):
+        identity = {"session_id": "session-x", "user": "operator"}
+        events = [
+            row("entry", "syslog", ts=10, action="session_open", **identity),
+            row("manager", "ecar", ts=11, action="create", image="/bin/systemd", command="systemd --user", **identity),
+            row("shell", "ecar", ts=20, action="create", image="/bin/sh", pid="15", **identity),
+            row("shell-stop", "ecar", ts=25, action="terminate", image="/bin/sh", pid="15", **identity),
+            row("late-shell", "ecar", ts=21, action="create", image="/bin/bash", pid="14", **identity),
+            row("fresh-a", "ecar", ts=26, action="create", image="/opt/unique-a", **identity),
+            row("fresh-b", "ecar", ts=27, action="create", image="/opt/unique-b", **identity),
+            row("login-121", "security", ts=179, action="login", user="test", detail="LogonType=10"),
+            row("login-120", "security", ts=180, action="login", user="test", detail="LogonType=2"),
+            row("login-network", "security", ts=250, action="login", user="test", detail="LogonType=3"),
+            row("malicious", "ecar", ts=300, action="create", image="/opt/confirmed", user="test"),
+        ]
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in events])
+            graph = ProvenanceGraph(engine, [])
+            result = resolve(graph, [self.node("fresh-a"), self.node("malicious")], {"malicious"})
+        self.assertEqual({i for node in result for i in node.supporting_log_ids},
+                         {"fresh-a", "entry", "manager", "shell", "shell-stop", "malicious", "login-120"})
+
+    def test_write_exec_closure_periodic_siblings_and_cross_host_link(self):
+        write = row("write", "ecar", ts=19, action="file_write", target="/opt/program")
+        events = [write, *[
+            row(f"run-{n}", "ecar", ts=10 * n, action="create", pid=str(n), image="/opt/program",
+                command=f"program --input value-{n}")
+            for n in (1, 2, 400)
+        ], row("origin", "ecar", ts=21, action="flow", pid="2"),
+            replace(row("remote", "security", ts=22, action="login"), canonical_host="target"),
+            replace(row("independent", "ecar", ts=23, action="command"), canonical_host="unlinked"),
+            row("sibling-flow", "ecar", ts=4001, action="flow", pid="400")]
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in events])
+            graph = ProvenanceGraph(engine, [])
+            graph.add(graph.rows["origin"], graph.rows["remote"], "lateral")
+            result = resolve(graph, [self.node("run-1", "run-2", "run-400", "sibling-flow"),
+                                     self.node("remote"), self.node("independent", tactics=("TA0009",))],
+                             set())
+        self.assertEqual({i for node in result for i in node.supporting_log_ids}, {"write", "run-2", "remote"})
+
+    def test_strong_and_novel_roots_each_get_a_lead_and_survive_resolution(self):
+        strong = row("strong", "ecar", ts=1, action="create", image="/opt/anchor")
+        entry = row("novel-entry", "syslog", ts=3, action="session_open", session_id="novel", user="operator")
+        first = replace(entry, log_id="first", ts=4, action="create", image="/opt/new-one")
+        second = replace(first, log_id="second", ts=5, image="/opt/new-two")
+        alert = Alert(strong, 10, ("TA0002",), ())
+        from submission_agent.agent import Lead
+        from submission_agent.provenance import StorylineSubgraph
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(record) for record in (strong, entry, first, second)])
+            graph = ProvenanceGraph(engine, [alert])
+            story = StorylineSubgraph(["novel-entry", "first", "second"], [], 5, (), "novel_session")
+            agent = APTHunterAgent(engine, None, None, graph=graph, storylines=[story])
+            leads = agent._reserve_leads([Lead("s1", [alert], "test"), Lead("s2", [alert], "test")], {"strong"})
+            self.assertEqual({item.row.log_id for item in leads[0].anchors}, {"novel-entry", "first", "second"})
+            self.assertEqual([lead.lead_id for lead in leads[1:]], ["s1"])
+            result = resolve(graph, [self.node("strong"), self.node("first")], {"strong"})
+        self.assertEqual({i for node in result for i in node.supporting_log_ids}, {"strong", "novel-entry", "first"})
 
 
 class ParsingTests(TestCase):
@@ -238,8 +428,9 @@ class EvidenceTests(TestCase):
             ids = {r.log_id for r in records}
 
             def tactics(*log_ids, trusted=frozenset()):
-                result = build_prediction(engine, [EvidenceNode(list(log_ids), ["TA0001", "TA0002", "TA0011"],
-                                                                 "high")], {}, ids, c2_signal_ids=trusted)
+                result = build_prediction(engine, [EvidenceNode(list(log_ids), ["TA0002", "TA0001", "TA0011"],
+                                                                 "high")], {}, ids, c2_signal_ids=trusted,
+                                          confirmed_tactics={i: ["TA0001", "TA0011"] for i in log_ids})
                 self.assertTrue(set(log_ids) <= set(result["physical_id_set"]))
                 return set(result["ta_physical_ids"])
 
@@ -344,7 +535,7 @@ class EvidenceTests(TestCase):
         with LogEngine(Path(".")) as engine:
             engine._insert([ROW_VALUES(item) for item in rows])
             result = build_prediction(engine, [EvidenceNode(
-                ["pr-0","pr-1","pr-2","pr-3","pr-3","pr-fake"], ["TA0002","TA0112"], "high")], scores, ids)
+                ["pr-0","pr-1","pr-2","pr-3","pr-3","pr-fake"], ["TA0112","TA0002"], "high")], scores, ids)
         self.assertEqual(result["ta_physical_ids"]["TA0112"], ["pr-3","pr-2","pr-1"])
         for invalid in (
             {**result, "extra": []}, {"ta_physical_ids":{"TA0002":["pr-0","pr-0"]},"physical_id_set":["pr-0"]},
@@ -405,25 +596,26 @@ class BudgetTests(TestCase):
 
     def test_429_502_retry_switch_and_usage(self):
         requests, waits = [], []
-        statuses = iter((429, 502, 200))
+        statuses = iter((429, 429, 502, 429, 200))
         def sender(body, timeout):
             requests.append(body)
             status = next(statuses)
             if status != 200:
                 request = httpx.Request("POST", "https://example.test")
                 raise httpx.HTTPStatusError("gateway failure", request=request,
-                                             response=httpx.Response(status, request=request))
+                                             response=httpx.Response(status, request=request,
+                                                 headers={"Retry-After": "7"} if len(requests) == 2 else {}))
             return {"usage":{"prompt_tokens":100,"completion_tokens":60},
                     "choices":[{"message":{"content":"{}"}}]}
         gateway = Gateway("https://example.test/v1", "test", parse_models('["glm-5.3-flash","hy4-flash"]'),
-                          send=sender, sleep=waits.append)
+                          send=sender, sleep=waits.append, jitter=lambda low, high: 1)
         budget = BudgetPool().allocate(21)
         self.assertEqual(gateway.complete([], [], budget)[0], 1)
-        self.assertEqual(waits, [.5])
-        self.assertEqual([request["model"] for request in requests], ["glm-5.3-flash","glm-5.3-flash","hy4-flash"])
+        self.assertEqual(waits, [2, 7, 10])
+        self.assertEqual([request["model"] for request in requests], ["glm-5.3-flash"] * 4 + ["hy4-flash"])
         self.assertTrue(all("thinking" not in request and request["reasoning_effort"] == "low" for request in requests))
         self.assertEqual((budget.counters.calls, budget.counters.failed_requests, budget.counters.prompt,
-                          budget.counters.completion), (3, 2, 100, 60))
+                          budget.counters.completion), (5, 4, 100, 60))
         self.assertGreater(budget.counters.estimated_prompt, 0)
         self.assertIsNone(gateway.complete([], [], BudgetPool(cap=0).allocate(1)))
 
@@ -538,20 +730,6 @@ class BudgetTests(TestCase):
         self.assertEqual(incident_record_ids([flow], seen), {"flow", "entry", "child"})
         self.assertEqual(incident_record_ids([], seen), set(seen))
 
-    def test_verified_novel_images_recover_attributed_session_bootstrap(self):
-        rows = {
-            r.log_id: r for r in (row("login", "ecar", action="login"),
-                                 row("first", "ecar", action="create", image="/opt/first"),
-                                 row("next", "ecar", action="create", image="/opt/next"))
-        }
-        packet = {"candidate_nodes": [], "rare_sessions": [
-            {"bootstrap_ids": ["login"], "row_meta": {"first": [1, 1], "next": [1, 1]}}
-        ]}
-        added = [{"supporting_log_ids": [key], "tactic_ids": ["TA0002"]} for key in ("first", "next")]
-        self.assertEqual(len(read_verdict(render({"add": added[:1]}), packet, rows)), 1)
-        self.assertEqual(read_verdict(render({"add": added}), packet, rows)[-1],
-                         EvidenceNode(["login"], ["TA0002"], "high"))
-
     def test_function_call_then_confirm_known_id(self):
         anchor = row("pr-a", "ecar", ts=100, action="create", pid="10")
         responses = iter((
@@ -600,16 +778,14 @@ class BudgetTests(TestCase):
                 elif turn == 3:
                     message = {"content": json.dumps({"nodes": [node(expected), node("pr-child", "medium"),
                                                                  node("pr-other"), node("pr-later", "medium")]})}
-                else:
+                elif "You are Verifier" in payload["messages"][0]["content"]:
                     packet = json.loads(payload["messages"][1]["content"])
-                    picked = {candidate["supporting_log_ids"][0]: candidate["cid"]
-                              for candidate in packet["candidate_nodes"]}
-                    message = {"content": json.dumps({
-                        "keep": [{"cid": picked[log_id], "tactic_ids": ["TA0002"]}
-                                 for log_id in (expected, "pr-child")],
-                        "add": [{"supporting_log_ids": ["pr-later"], "tactic_ids": ["TA0002"]},
-                                {"supporting_log_ids": ["pr-invented"], "tactic_ids": ["TA0002"]}],
-                    })}
+                    chosen = [item["cid"] for item in packet["candidate_nodes"]
+                              if packet["records"][item["supporting_log_ids"][0]].get("image")
+                              != "/opt/example-tool"]
+                    message = {"content": json.dumps({"keep": chosen, "drop_ids": {}, "add": []})}
+                else:
+                    message = {"content": "{}"}
                 response = json.dumps({"choices":[{"message":message}],
                                        "usage":{"prompt_tokens":300,"completion_tokens":50}}).encode()
                 self.send_response(200)
@@ -656,7 +832,7 @@ class BudgetTests(TestCase):
                      patch.dict(os.environ, {"DATA_PATH":str(root / "data"), "ANSWER_PATH":str(root / "answer"),
                                              "OPENAI_BASE_URL":f"http://127.0.0.1:{server.server_port}/v1",
                                              "OPENAI_API_KEY":"test-only", "OPENAI_MODEL":'["deepseek-v4.1-flash","glm-5.3"]',
-                                             "AGENT_TIME_SECONDS":"120", "AGENT_BUDGET_CNY":"3"}):
+                                             "AGENT_TIME_SECONDS":"120", "AGENT_BUDGET_CNY":"3", "AGENT_VERIFIER_VOTES":"2"}):
                     stderr = StringIO()
                     with redirect_stderr(stderr):
                         self.assertEqual(main(), 0)
@@ -670,7 +846,7 @@ class BudgetTests(TestCase):
         self.assertEqual(set(result["ta_physical_ids"]), {"TA0002", "TA0005"})
         self.assertEqual(result["ta_physical_ids"]["TA0005"], ["pr-clear"])
         self.assertEqual(len(result["ta_physical_ids"]["TA0002"]), 3)
-        self.assertEqual(len(requests), 5)
+        self.assertEqual(len(requests), 6)
         self.assertNotIn("tools", requests[0][1])
         first = json.loads(requests[1][1]["messages"][1]["content"])
         self.assertTrue({"pr-child", "pr-other", "pr-later"} <= {record["log_id"] for record in first["context"]})
@@ -681,17 +857,19 @@ class BudgetTests(TestCase):
         self.assertIn("tools", requests[2][1])
         packet = json.loads(requests[3][1]["messages"][1]["content"])
         self.assertEqual({node["confidence"] for node in packet["candidate_nodes"]}, {"high", "medium"})
-        self.assertEqual([item['log_id'] for item in packet['confirmed_anchors']], ['pr-clear'])
-        self.assertEqual(set(packet["records"]), set(index) - {"pr-mirror"})
+        self.assertEqual(len(packet['confirmed_anchors']), 1)
+        self.assertNotIn('pr-', render(packet))
+        self.assertEqual(len(packet["records"]), len(index) - 1)
         self.assertNotIn("tools", requests[3][1])
         self.assertEqual(requests[3][1]["response_format"], {"type": "json_object"})
-        self.assertEqual([body["model"] for _, body in requests],
-                         ["glm-5.3"] + ["deepseek-v4.1-flash"] * 2 + ["glm-5.3","deepseek-v4.1-flash"])
-        self.assertIn("calls=5 failed_calls=0 prompt_tokens=1500 completion_tokens=250", stderr.getvalue())
-        self.assertIn("Independently review",requests[4][1]["messages"][0]["content"])
-        for route, body in requests:
+        self.assertCountEqual([body["model"] for _, body in requests],
+                              ["glm-5.3"] * 2 + ["deepseek-v4.1-flash"] * 4)
+        self.assertIn("calls=6 failed_calls=0 prompt_tokens=1800 completion_tokens=300", stderr.getvalue())
+        self.assertIn("Label the observed behavior", requests[5][1]["messages"][0]["content"])
+        for turn, (route, body) in enumerate(requests):
             self.assertEqual(route, "/v1/chat/completions")
-            self.assertEqual(body["reasoning_effort"], "low")
+            effort = "none" if turn >= 3 and body["model"] == "deepseek-v4.1-flash" else "low"
+            self.assertEqual(body["reasoning_effort"], effort)
             self.assertNotIn("thinking", body)
 
     def test_runner_processes_scenarios_concurrently_before_marking_done(self):
@@ -1008,8 +1186,8 @@ class BudgetTests(TestCase):
                     {"lead_id": str(i), "anchor_ids": [alert.row.log_id], "focus": "launch"}
                     for i, alert in enumerate(alerts)
                 ]})}
-            self.assertEqual(options["tier"], "strong")
-            self.assertEqual(budget.remaining_time(True), 90)
+            self.assertEqual(options["tier"], "verdict")
+            self.assertEqual(budget.remaining_time(True), 65)
             packet = json.loads(_messages[-1]["content"])
             self.assertEqual([node["lead_id"] for node in packet["candidate_nodes"]], ["0", "1"])
             return 0, {"content": '{"keep":[],"add":[]}'}
@@ -1090,7 +1268,7 @@ class BudgetTests(TestCase):
                 ["peer-login", "peer-command", "peer-task"],
             )
 
-    def test_failed_verifier_suppresses_high_evidence_when_strong_signals_exist(self):
+    def test_failed_verifier_keeps_offline_evidence(self):
         anchor = row("anchor", "ecar", ts=100, action="create", pid="10", image="/opt/target")
         medium = row("medium", "ecar", ts=102, action="create", pid="11", ppid="10", image="/opt/child")
         strong = [Alert(anchor, 10, ("TA0002",), ("confirmed",))]
@@ -1116,24 +1294,24 @@ class BudgetTests(TestCase):
                             budget.spent = budget.cap
                     else:
                         self.assertEqual(body["model"], "glm-5.3")
-                        self.assertGreater(timeout, 88)
-                        self.assertLessEqual(timeout, 90)
+                        self.assertGreater(timeout, 0)
+                        self.assertLessEqual(timeout, 65)
                         raise TimeoutError("simulated network timeout")
                     return {"choices": [{"message": {"content": json.dumps(document)}}]}
 
                 models = parse_models('["deepseek-v4.1-flash","glm-5.3"]')
                 gateway = Gateway("http://localhost", "test", models, send=send, sleep=lambda _: None)
                 if failure == "timeout":
-                    gateway.routes["strong"] = gateway.routes["strong"][:1]
+                    gateway.routes["verdict"] = gateway.routes["verdict"][:1]
                 agent = APTHunterAgent(engine, gateway, budget)
                 nodes = agent.run(strong, strong)
                 self.assertEqual(nodes, [])
                 prediction = build_prediction(engine, [*nodes, EvidenceNode(["anchor"], ["TA0002"], "high")],
                                               {}, {"anchor", "medium"})
                 self.assertEqual(prediction["physical_id_set"], ["anchor"])
-                self.assertEqual(budget.stage_errors, {"verifier": 1})
-                self.assertEqual(budget.stages["verifier"].calls, 0 if failure == "cost" else 2)
-                self.assertEqual(budget.stages["verifier"].timeouts, 0 if failure == "cost" else 2)
+                self.assertEqual(budget.stage_errors, {"verifier": 1, "audit": 1})
+                self.assertEqual(budget.stages["verifier"].calls, 0 if failure == "cost" else 4)
+                self.assertEqual(budget.stages["verifier"].timeouts, 0 if failure == "cost" else 4)
 
     def test_failed_verifier_without_strong_signals_requires_direct_causal_evidence(self):
         from submission_agent.provenance import ProvenanceGraph
@@ -1153,24 +1331,25 @@ class BudgetTests(TestCase):
                 evidence = [log, written] if log.log_id == "pr-high" else [log]
                 return [Candidate(EvidenceNode([r.log_id for r in evidence], ["TA0002"], "high"),
                                   "Direct evidence")], {r.log_id: r for r in evidence}
-            with patch.object(agent, "_triage", return_value=leads), \
+            with patch.dict(os.environ, {"DISABLE_LEGACY_SIGNALS": "1"}), \
+                    patch.object(agent, "_triage", return_value=leads), \
                     patch.object(agent, "investigate", side_effect=investigate), \
                     patch.object(gateway, "complete", return_value=None):
-                self.assertEqual(agent.run(anchors, []), [EvidenceNode(["pr-high", "pr-write"], ["TA0002"], "high")])
+                self.assertEqual([node.supporting_log_ids for node in agent.run(anchors, [])], [["pr-high", "pr-write"]])
 
-    def test_verdict_keep_calibrates_and_drops_and_add_rejects_unshown_ids(self):
-        packet = {"candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["pr-one", "pr-noise"]},
-                                     {"cid": "c2", "supporting_log_ids": ["pr-two"]}]}
-        shown = {"pr-one", "pr-noise", "pr-two", "pr-entry"}
-        verdict = {"keep": [{"cid": "c1", "tactic_ids": ["TA0007"], "drop_ids": ["pr-noise"]},
-                            {"cid": "c2", "tactic_ids": ["TA0005"], "drop_ids": ["pr-other"]},
-                            {"cid": "invented", "tactic_ids": ["TA0005"]}],
-                   "add": [{"supporting_log_ids": ["pr-entry"], "tactic_ids": ["TA0001"]},
-                           {"supporting_log_ids": ["pr-two", "pr-unseen"], "tactic_ids": ["TA0002"]}]}
-        self.assertEqual(read_verdict(render(verdict), packet, shown),
-                         [EvidenceNode(["pr-one"], ["TA0007"], "high"),
+    def test_short_verdict_roundtrip_and_unknown_ids(self):
+        packet = {"candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["pr-one", "pr-noise"],
+                                       "tactic_ids": ["TA0002"]}],
+                  "records": {"pr-one": {"action": "create"}}}
+        wire, aliases = short_packet(packet, dict.fromkeys(["pr-one", "pr-noise", "pr-entry"]))
+        verdict = {"keep": ["c1"], "drop_ids": {"c1": ["n2"]}, "add": [["n3"]]}
+        self.assertNotIn("pr-", render(wire))
+        self.assertEqual(read_short_verdict(render(verdict), wire, aliases, {"pr-entry": ("TA0001",)}),
+                         [EvidenceNode(["pr-one"], ["TA0002"], "high"),
                           EvidenceNode(["pr-entry"], ["TA0001"], "high")])
-        self.assertIsNone(read_verdict('{"keep":17}', packet, shown))
+        for invalid in ({"keep": ["c9"]}, {"keep": ["c1"], "drop_ids": {"c1": ["n3"]}},
+                        {"add": [["pr-one"]]}, {"add": [["n9"]]}, {"keep": 17}):
+            self.assertIsNone(read_short_verdict(render(invalid), wire, aliases, {}))
 
     def test_compaction_retains_recent_results_and_citable_ids(self):
         messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "initial"}]
@@ -1186,11 +1365,6 @@ class BudgetTests(TestCase):
         self.assertEqual(bounds[1], messages[1])
         self.assertEqual(bounds[-1], messages[-1])
         self.assertEqual(json.loads(bounds[3]["content"]), {"compacted_ids": ["pr-0"]})
-        seen = {f"pr-{i}" for i in range(4)}
-        verdict = {"add": [{"supporting_log_ids": ["pr-0"], "tactic_ids": ["TA0002"]}]}
-        self.assertEqual(read_verdict(render(verdict), {"candidate_nodes": []}, seen),
-                         [EvidenceNode(["pr-0"], ["TA0002"], "high")])
-
     def test_novel_executables_outrank_development_sessions(self):
         anchor = row("anchor", "ecar", action="create", ts=5000, image="/opt/service", ppid="1")
         identity = {"session_id": "short", "user": "user"}
@@ -1304,16 +1478,17 @@ class ProvenanceTests(TestCase):
             calls = []
             def complete(*args, **kwargs):
                 calls.append(kwargs)
-                content = {'keep': [], 'add': []} if kwargs['stage'] == 'verifier' else {
-                    'keep': [], 'add': [{'supporting_log_ids': ['pr-audit'], 'tactic_ids': ['TA0002']}]}
+                content = {'keep': [], 'add': []} if kwargs['stage'] == 'verifier' else (
+                    {'keep': [], 'add': [['n1']]} if kwargs['stage'] == 'audit' else {})
                 return 0, {'content': json.dumps(content)}
-            with patch.object(agent, '_triage', return_value=[Lead('one', [alert], 'review')]), \
+            with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': '1'}), \
+                 patch.object(agent, '_triage', return_value=[Lead('one', [alert], 'review')]), \
                  patch.object(agent, 'investigate', return_value=([], {})), \
                  patch.object(agent, '_verification_packet', return_value=({'candidate_nodes': [], 'records': {}, 'storylines': [graph.describe(story)]}, {'pr-audit': anchor})), \
                  patch.object(gateway, 'complete', side_effect=complete):
                 result = agent.run([alert], [])
             self.assertEqual(result[0].supporting_log_ids, ['pr-audit'])
-            self.assertEqual([item['stage'] for item in calls], ['verifier', 'audit'])
+            self.assertEqual([item['stage'] for item in calls], ['verifier', 'audit', 'tactics'])
             self.assertEqual(calls[1]['model_hint'], 1)
 
     def test_extended_event_parsing(self):
@@ -1399,19 +1574,18 @@ class GateOneRegressionTests(TestCase):
         self.assertTrue({'anchor', 'other'} <= reduced['records'].keys() <= visible.keys())
         self.assertLessEqual(len(render(reduced).encode()), int(.6 * len(render(packet).encode())))
 
-    def test_empty_triage_explores_strong_graph_and_empty_audit_keeps_verdict(self):
+    def test_empty_triage_explores_strong_graph_and_closes_verdict(self):
         from submission_agent.provenance import ProvenanceGraph
         written = replace(row('written', 'ecar', ts=1, action='file_write'), target='/tmp/tool')
         launched = row('launched', 'ecar', ts=2, action='create', image='/tmp/tool')
         node = EvidenceNode(['launched'], ['TA0002'], 'high')
         stages = []
-        responses = {'triage': {'leads': []}, 'verifier': {'keep': [{'cid': 'c1', 'tactic_ids': ['TA0002']}]},
-                     'audit': {'add': []}}
+        responses = {'triage': {'leads': []}, 'verifier': {'keep': ['c1']}, 'tactics': {}}
 
         def complete(*_args, stage, **options):
             stages.append(stage)
             if stage == 'verifier':
-                self.assertFalse(options['single_attempt'])
+                self.assertNotIn('model_limit', options)
             return 0, {'content': render(responses[stage])}
 
         gateway = Gateway('https://example.test', 'test', parse_models('hy4'))
@@ -1421,9 +1595,10 @@ class GateOneRegressionTests(TestCase):
             agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph, storylines=graph.storylines())
             with patch.object(gateway, 'complete', side_effect=complete), patch.object(
                     agent, 'investigate', return_value=([Candidate(node, 'Evidence')], {'launched': launched})) as explore:
-                self.assertEqual(agent.run([], []), [node])
+                self.assertEqual({i for item in agent.run([], []) for i in item.supporting_log_ids},
+                                 {'launched', 'written'})
             explore.assert_called_once()
-        self.assertEqual(stages, ['triage', 'verifier', 'audit'])
+        self.assertEqual(stages, ['triage', 'verifier', 'tactics'])
 
     def test_systemd_routine_and_windows_system_clear_log(self):
         from submission_agent.records import windows
@@ -1460,13 +1635,14 @@ class GateOneRegressionTests(TestCase):
         events = [write, start, linked, network, remote, independent_write, independent_start]
         with LogEngine(Path('.')) as engine:
             engine._insert([ROW_VALUES(r) for r in events])
-            agent = APTHunterAgent(engine, None, None, graph=ProvenanceGraph(engine, []))
+            from submission_agent.closure import resolve
+            graph = ProvenanceGraph(engine, [])
             verdict = [EvidenceNode([r.log_id], ['TA0002'], 'high') for r in events[:-2]]
-            result = agent._corroborated_verdict(verdict, set())
+            result = resolve(graph, verdict, set())
             self.assertEqual({i for node in result for i in node.supporting_log_ids},
                              {'written', 'launched', 'linked'})
             second = EvidenceNode(['other-write', 'other-start'], ['TA0002'], 'high')
-            self.assertIn(second, agent._corroborated_verdict([*verdict, second], set()))
+            self.assertIn(second.supporting_log_ids, [node.supporting_log_ids for node in resolve(graph, [*verdict, second], set())])
 
     def test_initial_access_allows_internal_remote_logon_and_web_worker_child(self):
         login = replace(row('entry', 'security', action='login'), src_ip='10.9.8.7', detail='LogonType=10')
@@ -1600,13 +1776,14 @@ class GateOneRegressionTests(TestCase):
         def complete(messages,*args,**kwargs):
             calls.append((len(messages[1]['content'].encode()),kwargs['model_hint']))
             return 0,{'content':'bad' if len(calls)==1 else '{"add":[]}'}
-        with patch.object(agent,'_triage',return_value=[Lead('test',[alert],'inspect')]), \
+        with patch.dict(os.environ, {'AGENT_VERIFIER_VOTES': '1'}), \
+             patch.object(agent,'_triage',return_value=[Lead('test',[alert],'inspect')]), \
              patch.object(agent,'investigate',return_value=([],{})), \
              patch.object(agent,'_verification_packet',return_value=(packet,{'anchor':evidence})), \
              patch.object(gateway,'complete',side_effect=complete):
             self.assertEqual(agent.run([alert],[]),[])
         self.assertTrue(agent.verifier_succeeded)
-        self.assertEqual([hint for _,hint in calls],[None,1])
+        self.assertEqual([hint for _,hint in calls],[0,1])
         self.assertLessEqual(calls[1][0],.6*calls[0][0])
 
     def test_single_route_verifier_timeout_retries_compact_body(self):
@@ -1689,8 +1866,10 @@ class GateOneRegressionTests(TestCase):
                         elif 'You are Explorer' in prompt:
                             shown=[item['event']['log_id'] for item in packet['anchors']]
                             answer={'nodes':[{'supporting_log_ids':[i],'tactic_ids':[expected[i]],'confidence':'high','rationale':'Observed test evidence'} for i in shown if i in expected]}
+                        elif 'You are Verifier' in prompt:
+                            answer={'keep':[n['cid'] for n in packet['candidate_nodes']], 'add':[]}
                         else:
-                            answer={'keep':[{'cid':n['cid'],'tactic_ids':n['tactic_ids']} for n in packet['candidate_nodes']], 'add':[]}
+                            answer={}
                         body=json.dumps({'choices':[{'message':{'content':json.dumps(answer)}}], 'usage':{'prompt_tokens':30,'completion_tokens':10}}).encode()
                         self.send_response(200); self.end_headers(); self.wfile.write(body)
                 with ThreadingHTTPServer(('127.0.0.1',0),Stub) as server:
@@ -1701,7 +1880,9 @@ class GateOneRegressionTests(TestCase):
                         nodes=agent.run(alerts,[])
                     finally:
                         server.shutdown(); thread.join()
-                self.assertEqual({(i,t) for n in nodes for i in n.supporting_log_ids for t in n.tactic_ids},
-                                 set(expected.items()))
+                self.assertTrue(set(expected.items()) <= {(i,t) for n in nodes for i in n.supporting_log_ids for t in n.tactic_ids})
+                if name == 'remote':
+                    self.assertTrue({i for n in nodes for i in n.supporting_log_ids} <=
+                                    {*expected, 'pr-share', 'pr-service'})
                 if name=='benign':
                     self.assertEqual(nodes,[])

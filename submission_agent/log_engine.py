@@ -14,6 +14,10 @@ import duckdb
 
 from .records import LogRecord, address, file_records, indexed_records, norm
 
+
+SESSION_BOOTSTRAP_BINS = ("login", "bash", "sh", "dash", "zsh", "fish",
+                          "cmd.exe", "powershell.exe", "pwsh", "pwsh.exe")
+
 COLUMNS = tuple(member.name for member in fields(LogRecord))
 TYPES = {"ts": "DOUBLE", "linenumber": "BIGINT", "network_links": "VARCHAR[]", "file_links": "VARCHAR[]"}
 SELECT = ", ".join(f'"{column}"' for column in COLUMNS)
@@ -605,8 +609,8 @@ class LogEngine:
             ),
             classified AS (
                 SELECT *, executable AND NOT dev AND cmd_freq <= 3 AS non_dev_rare,
-                    executable AND ts - preceding_entry <= 8 AND (
-                        bin IN ('login','bash','sh','dash','zsh','fish','cmd.exe','powershell.exe','pwsh','pwsh.exe')
+                    executable AND ts - preceding_entry <= 10 AND (
+                        bin IN (SELECT unnest(?::VARCHAR[]))
                         OR (bin = 'systemd' AND contains(command_key, '--user'))
                     ) AS bootstrap
                 FROM deduped
@@ -633,7 +637,7 @@ class LogEngine:
                 (dev_ratio < 0.5) DESC, distance, session_key, account_key, ts, log_id
             """,
             [invalid, invalid, anchor.canonical_host, anchor.ts - window, anchor.ts + window,
-             sorted(ROUTINE_DEV_BINS), anchor.ts, max_sessions, per_session],
+             sorted(ROUTINE_DEV_BINS), list(SESSION_BOOTSTRAP_BINS), anchor.ts, max_sessions, per_session],
         )
         result = {}
         for values in rows:
@@ -678,3 +682,10 @@ def compact(row):
         if value not in (None, ""):
             result[key] = value[:380 if key == "command" else 160] if isinstance(value, str) else value
     return result
+
+
+def session_bootstrap(row):
+    binary = row.image.strip('"').replace(chr(92), "/").casefold().rsplit("/", 1)[-1].lstrip("-")
+    return row.action in {"create", "command", "privileged_command"} and (
+        binary in SESSION_BOOTSTRAP_BINS or (binary == "systemd" and "--user" in row.command.casefold())
+    )

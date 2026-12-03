@@ -1,9 +1,12 @@
 """Contest model pricing, deadline allocation and bounded gateway retries."""
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field, replace
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
+import random
 import threading
 import time
 
@@ -38,12 +41,28 @@ OUTPUT_TOKENS = 8192
 TRIAGE_OUTPUT_TOKENS = 8192
 VERIFIER_OUTPUT_TOKENS = 8192
 RESERVE_OUTPUT_TOKENS = 4096
-ATTEMPTS_PER_MODEL = 2
+ATTEMPTS_PER_MODEL = 4
 MAX_REQUEST_SECONDS = 60
 STRONG_REQUEST_SECONDS = 90
 VERIFIER_SECONDS = 90
 VERIFIER_PROMPT_TOKENS = 10000
 TRANSIENT = {408, 429}
+RETRY_DELAYS = (2, 5, 10)
+
+
+def retry_delay(headers, attempt, jitter):
+    value = headers.get("Retry-After")
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError):
+                seconds = None
+        if seconds is not None and math.isfinite(seconds):
+            return min(15, max(0, seconds))
+    return RETRY_DELAYS[attempt] * jitter(.7, 1.3)
 
 
 def parse_models(raw):
@@ -60,9 +79,10 @@ def parse_models(raw):
         return matched
     if os.environ.get("ALLOW_CUSTOM_MODEL", "").strip().lower() in {"1", "true", "yes"}:
         custom = []
+        efforts = ALL_EFFORTS if os.environ.get("AGENT_CUSTOM_MODEL_NONTHINKING") == "1" else ALL_EFFORTS[1:]
         for item in dict.fromkeys(item for item in names if isinstance(item, str)):
             if isinstance(item, str) and item.strip():
-                custom.append(Model(item.strip(), 2.0, 8.0, "low", ALL_EFFORTS[1:]))
+                custom.append(Model(item.strip(), 2.0, 8.0, "low", efforts))
         return custom
     return []
 
@@ -87,6 +107,7 @@ class Counters:
     timeouts: int = 0
     truncated: int = 0
     calls: int = 0
+    injected_429: int = 0
 
 
 @dataclass
@@ -95,6 +116,7 @@ class BudgetPool:
     seconds: float = 3300
     clock: object = time.monotonic
     spent: float = 0.0
+    scene_count: int = 1
     in_flight: float = field(default=0.0, init=False)
     deadline: float = field(init=False)
     lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
@@ -112,6 +134,7 @@ class BudgetPool:
             return SceneBudget(
                 self, scene_cap,
                 now + share, now + max(0, share - min(8, share * .10)),
+                remaining_scenes=remaining,
             )
 
 
@@ -124,10 +147,12 @@ class SceneBudget:
     spent: float = 0
     counters: Counters = field(default_factory=Counters)
     stages: dict[str, Counters] = field(default_factory=dict)
+    model_usage: dict[tuple[str, str], Counters] = field(default_factory=dict)
     stage_seconds: dict[str, float] = field(default_factory=dict)
     stage_errors: dict[str, int] = field(default_factory=dict)
     verifier_reserve: float = 0
     verifier_seconds: float = VERIFIER_SECONDS
+    remaining_scenes: int = 1
     _in_flight: float = field(default=0.0, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _local: threading.local = field(default_factory=threading.local, init=False, repr=False)
@@ -168,6 +193,15 @@ class SceneBudget:
             self.count(stats, "calls")
             return True
 
+    def admits_second_vote(self, first_cost, second_cost):
+        with self.pool.lock, self._lock:
+            projected = max(self.spent + first_cost + second_cost, self.pool.spent /
+                            max(1, self.pool.scene_count - self.remaining_scenes + 1))
+            return (self.admits(first_cost + second_cost)
+                    and self.pool.spent + self.pool.in_flight
+                    + first_cost + second_cost + projected * (self.remaining_scenes - 1)
+                    <= min(17, self.pool.cap))
+
     def end_request(self, reserve):
         with self.pool.lock, self._lock:
             self._in_flight = max(0.0, self._in_flight - reserve)
@@ -178,12 +212,13 @@ class SceneBudget:
             for counters in (self.counters, stats):
                 setattr(counters, name, getattr(counters, name) + 1)
 
-    def charge(self, model, prompt, completion, measured, stats):
+    def charge(self, model, prompt, completion, measured, stats, stage):
         cost = model.cost(prompt, completion)
         with self.pool.lock, self._lock:
             self.spent += cost
             self.pool.spent += cost
-            for counters in (self.counters, stats):
+            usage = self.model_usage.setdefault((stage, model.name), Counters())
+            for counters in (self.counters, stats, usage):
                 if measured:
                     counters.prompt += prompt
                     counters.completion += completion
@@ -197,7 +232,7 @@ class Gateway:
     _semaphores = {}
     _fast_semaphores = {}
 
-    def __init__(self, base_url, key, models, *, send=None, sleep=time.sleep):
+    def __init__(self, base_url, key, models, *, send=None, sleep=time.sleep, jitter=random.uniform):
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         self.key = key
         self.models = models if key and base_url else []
@@ -207,10 +242,29 @@ class Gateway:
             replace(model, effort="low") if model.effort != "low" and "low" in model.supported_efforts else model
             for model in self.models
         ]}
+        no_thinking = {"hy4", "deepseek-v4.1-flash"}
+        official = {model.name for model in MODELS}
+        self.routes["verdict"] = [
+            replace(model, effort="none") if model.name in no_thinking or
+            (model.name not in official and "none" in model.supported_efforts) else model
+            for model in self.routes["strong"]
+        ]
+        self.routes["tactics"] = [model for model in self.routes["verdict"] if model.name in no_thinking]
+        if not self.routes["tactics"]:
+            self.routes["tactics"] = self.routes["verdict"]
         self.verifier_output_tokens = max(VERIFIER_OUTPUT_TOKENS, int(env_float(
             "AGENT_VERIFIER_OUTPUT_TOKENS", VERIFIER_OUTPUT_TOKENS, 16384)))
         self.send = send or self._send
         self.sleep = sleep
+        self.jitter = jitter
+        self._congestion = threading.Condition()
+        self._rate_limits = deque(maxlen=3)
+        self._active = self._successes = 0
+        self._congested = False
+        self._inject_verifier_429 = (
+            os.environ.get("ALLOW_CUSTOM_MODEL") == "1" and
+            os.environ.get("AGENT_LOCAL_INJECT_VERIFIER_429") == "1"
+        )
         try:
             limit = max(1, min(32, int(os.environ.get('AGENT_MAX_INFLIGHT', '4'))))
         except ValueError:
@@ -218,6 +272,32 @@ class Gateway:
         with self._semaphore_lock:
             self._fast_slots = self._fast_semaphores.setdefault(limit,threading.BoundedSemaphore(max(1,limit-1)))
             self._semaphore = self._semaphores.setdefault(limit, threading.BoundedSemaphore(limit))
+
+    def _enter(self, budget, protect):
+        with self._congestion:
+            while self._congested and self._active >= 2:
+                remaining = budget.remaining_time(True, protect)
+                if remaining <= 1:
+                    return False
+                self._congestion.wait(timeout=remaining)
+            self._active += 1
+            return True
+
+    def _leave(self):
+        with self._congestion:
+            self._active -= 1
+            self._congestion.notify_all()
+
+    def _observe_response(self, status, now):
+        with self._congestion:
+            if status == 429:
+                self._rate_limits.append(now)
+                self._congested |= len(self._rate_limits) == 3 and now - self._rate_limits[0] <= 60
+            self._successes = self._successes + 1 if status == 200 else 0
+            if self._congested and self._successes >= 3:
+                self._congested = False
+                self._rate_limits.clear()
+                self._congestion.notify_all()
 
     def reserve_verifier(self, budget):
         route = self.routes["strong"]
@@ -254,21 +334,27 @@ class Gateway:
 
     def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None,
                  effort=None, single_attempt=False, model_limit=None, truncation_retry_seconds=None,
-                 truncation_retry_messages=None):
+                 truncation_retry_messages=None, output_tokens=None, exclude_models=()):
         route = self.routes[tier]
         start = 0 if model_hint is None else model_hint
+        stage = stage or tier
         with budget._lock:
-            stats = budget.stages.setdefault(stage or tier, Counters())
+            stats = budget.stages.setdefault(stage, Counters())
         protect = stage in {"triage", "explorer"}
-        max_seconds = STRONG_REQUEST_SECONDS if tier == "strong" else MAX_REQUEST_SECONDS
-        default_output = (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
+        max_seconds = STRONG_REQUEST_SECONDS if tier in {"strong", "verdict"} else MAX_REQUEST_SECONDS
+        default_output = output_tokens or (TRIAGE_OUTPUT_TOKENS if stage == "triage" else
                           self.verifier_output_tokens if stage in {"verifier", "audit"} else OUTPUT_TOKENS)
         end = len(route) if model_limit is None else min(len(route), start + model_limit)
         if single_attempt:
             end = min(end, start + 1)
-        for index in range(start, end):
+        indices = [i for i in range(start, end) if route[i].name not in exclude_models]
+        wait_left = 30
+        while indices:
+            index = indices.pop(0)
             model = route[index]
             max_output = default_output
+            if tier == "verdict" and model.effort != "none":
+                max_output = max(max_output, self.verifier_output_tokens)
             body = {
                 "model": model.name, "messages": messages,
                 "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
@@ -279,6 +365,9 @@ class Gateway:
                 body["response_format"] = {"type": "json_object"}
             attempt = 0
             while attempt < ATTEMPTS_PER_MODEL:
+                headers = {}
+                truncated = False
+                backoff = False
                 reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
                 reserve = model.cost(reserved_prompt, min(max_output, RESERVE_OUTPUT_TOKENS))
                 queued = budget.pool.clock()
@@ -286,7 +375,7 @@ class Gateway:
                 budget.request_deadline = None
                 fast_slot = False
                 try:
-                    if tier != 'strong':
+                    if tier == 'fast':
                         fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True,protect))
                         if not fast_slot:
                             break
@@ -297,7 +386,10 @@ class Gateway:
                 finally:
                     if deadline is not None:
                         budget.request_deadline = deadline + (budget.pool.clock()-queued)
-                if not budget.begin_request(reserve, protect, stats):
+                entered = self._enter(budget, protect)
+                if not entered or not budget.begin_request(reserve, protect, stats):
+                    if entered:
+                        self._leave()
                     self._semaphore.release()
                     if fast_slot:
                         self._fast_slots.release()
@@ -307,9 +399,19 @@ class Gateway:
                     timeout = max_seconds
                     if attempt and body.get("messages") is truncation_retry_messages:
                         timeout = max(timeout, truncation_retry_seconds or 0)
+                    if stage == "verifier":
+                        with self._congestion:
+                            inject, self._inject_verifier_429 = self._inject_verifier_429, False
+                        if inject:
+                            budget.count(stats, "injected_429")
+                            request = httpx.Request("POST", self.endpoint)
+                            raise httpx.HTTPStatusError("local test injection", request=request,
+                                response=httpx.Response(429, request=request, headers={"Retry-After": "2"}))
                     response = self.send(body.copy(), min(timeout, budget.remaining_time(True, protect)))
                 except httpx.HTTPStatusError as error:
                     status = error.response.status_code
+                    self._observe_response(status, budget.pool.clock())
+                    headers = error.response.headers
                     if "response_format" in body and status in {400, 422}:
                         body.pop("response_format")
                         budget.count(stats, "failed_requests")
@@ -317,29 +419,35 @@ class Gateway:
                     if status in {408, 504}:
                         budget.count(stats, "timeouts")
                     retry = status in TRANSIENT or status >= 500
+                    backoff = retry
                     # A gateway timeout/error can occur after the upstream billed the request.
                     if status in {408} or status >= 500:
-                        budget.charge(model, reserved_prompt, max_output, False, stats)
+                        budget.charge(model, reserved_prompt, max_output, False, stats, stage)
                 except (httpx.RequestError, TimeoutError, ValueError) as error:
+                    self._observe_response(0, budget.pool.clock())
                     if isinstance(error, (TimeoutError, httpx.TimeoutException)):
                         budget.count(stats, "timeouts")
                     retry = True
-                    budget.charge(model, reserved_prompt, max_output, False, stats)
+                    backoff = True
+                    budget.charge(model, reserved_prompt, max_output, False, stats, stage)
                 else:
+                    self._observe_response(200, budget.pool.clock())
                     usage = response.get("usage") if isinstance(response, dict) else None
                     prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
                     completion = usage.get("completion_tokens") if isinstance(usage, dict) else None
                     measured = all(type(value) is int and value >= 0 for value in (prompt, completion))
                     budget.charge(model, prompt if measured else reserved_prompt,
-                                  completion if measured else max_output, measured, stats)
+                                  completion if measured else max_output, measured, stats, stage)
                     choices = response.get("choices") if isinstance(response, dict) else None
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                         choice = choices[0]
                         if choice.get("finish_reason") == "length":
                             budget.count(stats, "truncated")
+                            truncated = True
                             body["reasoning_effort"] = "none" if "none" in model.supported_efforts else "low"
                             if stage in {"verifier", "audit", "triage"}:
-                                max_output = min(16384, max(12288, int(max_output * 1.5)))
+                                max_output = min(16384, max(default_output if output_tokens else 12288,
+                                                           int(max_output * 1.5)))
                                 body["max_tokens"] = max_output
                             if truncation_retry_messages is not None:
                                 body["messages"] = truncation_retry_messages
@@ -352,14 +460,22 @@ class Gateway:
                             return index, choice["message"]
                     retry = True
                 finally:
+                    self._leave()
                     if fast_slot:
                         self._fast_slots.release()
                     budget.end_request(active_reserve)
                     self._semaphore.release()
                 budget.count(stats, "failed_requests")
-                delay = 0.5 * 2 ** attempt
-                attempt += 1
-                if single_attempt or not retry or attempt == ATTEMPTS_PER_MODEL or budget.remaining_time(True, protect) < delay + 1:
+                if truncated and tier == "verdict" and indices:
+                    indices.sort(key=lambda i: route[i].effort != "none")
                     break
-                self.sleep(delay)
+                if single_attempt or not retry or attempt >= len(RETRY_DELAYS):
+                    break
+                delay = retry_delay(headers, attempt, self.jitter) if backoff else 0
+                attempt += 1
+                if wait_left < delay or budget.remaining_time(True, protect) < delay + 1:
+                    break
+                if delay:
+                    self.sleep(delay)
+                    wait_left -= delay
         return None

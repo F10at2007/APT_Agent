@@ -57,14 +57,11 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
         if gateway.models:
             agent = APTHunterAgent(engine, gateway, budget, graph=graph, storylines=storylines)
             try:
-                nodes = agent.run(alerts, strong)
-                if (agent.verifier_succeeded or nodes) and budget.remaining_time():
-                    # Strong signals already passed an independent offline confirmation chain.
-                    # Keep their evidence and tactic votes alongside the verifier's findings.
-                    retained = [node for node in fallback
-                                if node.supporting_log_ids[0] in strong_ids or not agent.verifier_succeeded]
+                nodes = agent.run(alerts, strong, retained=fallback,
+                                  preceding_login_ids=prediction_options["preceding_login_ids"])
+                if nodes and budget.remaining_time():
                     updated = build_prediction(
-                        engine, [*retained, *nodes], scores, index_ids, budget.check, **prediction_options,
+                        engine, nodes, scores, index_ids, budget.check, closed=True, **prediction_options,
                     )
                     checkpoint(updated)
                     prediction = updated
@@ -111,7 +108,8 @@ def main():
     if not indexes:
         print("[runner] No indexed scenarios", file=sys.stderr)
         return 1
-    pool = BudgetPool(contest_budget(len(indexes)), env_float("AGENT_TIME_SECONDS", 3300, 3300))
+    pool = BudgetPool(contest_budget(len(indexes)), env_float("AGENT_TIME_SECONDS", 3300, 3300),
+                      scene_count=len(indexes))
     gateway = Gateway.from_env()
     try:
         concurrency = max(1, min(3, int(os.environ.get("AGENT_CONCURRENCY", "2"))))
@@ -152,12 +150,17 @@ def main():
                     "seconds": round(seconds, 3), "errors": budget.stage_errors.get(stage, 0)}
             for stage, seconds in budget.stage_seconds.items()
         }
+        model_tokens = {f"{stage}/{model}": [
+            counts.prompt + counts.estimated_prompt,
+            counts.completion + counts.estimated_completion,
+        ] for (stage, model), counts in budget.model_usage.items()}
         print(
             f"[runner] scenario={name} indexed={count} predicted={len(prediction['physical_id_set'])} "
             f"seconds={time.monotonic() - started:.2f} calls={usage.calls} failed_calls={usage.failed_requests} "
             f"prompt_tokens={usage.prompt} completion_tokens={usage.completion} "
             f"estimated_prompt_tokens={usage.estimated_prompt} estimated_completion_tokens={usage.estimated_completion} "
-            f"cost_cny={budget.spent:.6f} stages={json.dumps(stages, separators=(',', ':'))}",
+            f"cost_cny={budget.spent:.6f} stages={json.dumps(stages, separators=(',', ':'))} "
+            f"model_tokens={json.dumps(model_tokens, separators=(',', ':'))}",
             file=sys.stderr,
         )
         return failures
