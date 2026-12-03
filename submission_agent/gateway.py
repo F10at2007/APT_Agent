@@ -206,7 +206,7 @@ class SceneBudget:
     def admits_second_vote(self, first_cost, second_cost):
         with self.pool.lock, self._lock:
             return (self.admits(first_cost + second_cost)
-                    and self.projected_cost(first_cost + second_cost) <= min(16.5, self.pool.cap))
+                    and self.projected_cost(first_cost + second_cost) <= .85 * self.pool.cap)
 
     def end_request(self, reserve):
         with self.pool.lock, self._lock:
@@ -365,6 +365,11 @@ class Gateway:
                 "model": model.name, "messages": messages,
                 "max_tokens": max_output, "reasoning_effort": effort if effort in model.supported_efforts else model.effort,
             }
+            if (tier in {"verdict", "tactics"} and "none" in model.supported_efforts
+                    and os.environ.get("ALLOW_CUSTOM_MODEL") == "1"
+                    and os.environ.get("AGENT_CUSTOM_MODEL_NONTHINKING") == "1"
+                    and all(model.name != official.name for official in MODELS)):
+                body["reasoning_effort"] = "none"
             if tools:
                 body["tools"] = tools
             elif json_mode:
@@ -375,23 +380,17 @@ class Gateway:
                 truncated = False
                 backoff = False
                 reserved_prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-                reserve = model.cost(reserved_prompt, min(max_output, RESERVE_OUTPUT_TOKENS))
-                queued = budget.pool.clock()
-                deadline = budget.request_deadline
-                budget.request_deadline = None
+                output_reserve = 6144 if tier in {"verdict", "strong"} else RESERVE_OUTPUT_TOKENS
+                reserve = model.cost(reserved_prompt, min(max_output, output_reserve))
                 fast_slot = False
-                try:
-                    if tier in {"fast", "economy", "hunter", "skeptic"}:
-                        fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True,protect))
-                        if not fast_slot:
-                            break
-                    if not self._semaphore.acquire(timeout=budget.remaining_time(True,protect)):
-                        if fast_slot:
-                            self._fast_slots.release()
+                if tier in {"fast", "economy", "hunter", "skeptic"}:
+                    fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True, protect))
+                    if not fast_slot:
                         break
-                finally:
-                    if deadline is not None:
-                        budget.request_deadline = deadline + (budget.pool.clock()-queued)
+                if not self._semaphore.acquire(timeout=budget.remaining_time(True, protect)):
+                    if fast_slot:
+                        self._fast_slots.release()
+                    break
                 entered = self._enter(budget, protect)
                 if not entered or not budget.begin_request(reserve, protect, stats):
                     if entered:

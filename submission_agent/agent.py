@@ -85,8 +85,9 @@ SKEPTIC = EVIDENCE_RULE + SQL_GUIDE + (
     "Check whole-scene recurrence, periodic intervals, account baselines and causal ties to the incident. "
     "Use observed evidence to distinguish exact repeated behavior from generic account or host activity. "
     "For a strong challenge use a scoped aggregate query with a count and quote its exact result as "
-    "'q1: [row as JSON]' using the receipt returned by query_sql. Scope by host, user or image, or return "
-    "the relevant entity as a result column. Use weak when facts fail to establish a benign explanation. "
+    "'q1: [row as JSON]' using the receipt returned by query_sql. Filter or group by behavior such as "
+    "action, image, command or target. Include the specific candidate IDs and show at least three "
+    "occurrences of that behavior. Use weak for host totals or insufficient evidence. "
     'Return {"challenges":[{"group_id":"g1","cids":["c4"],"challenge_level":"strong|weak|none",'
     '"benign_hypothesis":"one sentence","sql_evidence":"q1: [exact row]"}]}.'
 )
@@ -99,6 +100,7 @@ VERIFIER = SESSION_ATTRIBUTION + (
     "Keep candidates with supported records, and drop unrelated records within them. "
     "Use add for missing steps from the shown story and session evidence. Group only records for the same action. "
     "Evaluate the Skeptic challenges against the candidate evidence. An audit may include the first vote. "
+    "Keep internal reasoning brief. Do not restate individual logs. "
     'Return one compact JSON object only: {"keep":["c1","c3"],"drop_ids":{"c3":["n12"]},"add":[["n40","n41"]]}. '
     "Use only shown c and n references. Return at most 60 keep entries and 48 added groups. No prose or tactics."
 )
@@ -112,7 +114,8 @@ TACTIC_LABELER = (
     "or execution and DLL side-loading support TA0002 or TA0005 as appropriate. They do not establish TA0003. "
     "Collection requires targeted acquisition. "
     "Command and Control requires communication evidence. Defense Impairment requires an identified security control. "
-    'Return JSON only, keyed by node: {"c1":{"primary":"TA0002","secondary":"TA0005"}}. '
+    'Keep internal reasoning brief and do not restate logs. Return compact JSON only, keyed by node: '
+    '{"c1":{"primary":"TA0002","secondary":"TA0005"}}. '
     + TACTICS + " Definitions: "
     + "; ".join(f"{key} means {definition}" for key, definition in TACTIC_DEFINITIONS.items())
 )
@@ -122,6 +125,7 @@ EXPLORER_MESSAGE_BYTES = 36000
 MODES = ("around", "session", "process_tree", "host_activity", "rare_sessions")
 INITIAL_CONTEXT_ROWS = 32
 VERIFIER_PACKET_BYTES = 28000
+VERIFIER_CHALLENGE_BYTES = 2500
 VERIFIER_ANCHOR_BYTES = 3500
 VERIFIER_CANDIDATE_BYTES = 16000
 VERIFIER_STORY_BYTES = 13000
@@ -346,14 +350,43 @@ def grounded_challenge(proof, receipts, rows):
         return False
     sql, results = receipts[receipt.strip()]
     if (not isinstance(fact, list) or fact not in results
-            or not any(type(value) in (int, float) and value > 0 for value in fact)
-            or not re.search(r"\b(?:count|sum|avg|median|min|max)\s*\(", sql, re.I)):
+            or not any(type(value) in (int, float) and value >= 3 for value in fact)):
         return False
-    entities = {value.casefold() for row in rows for value in (row.canonical_host, row.user, row.image)
-                if value and value != "-"}
-    literals = {value.replace("''", "'").casefold() for value in re.findall(r"'((?:''|[^'])*)'", sql)}
+    literals = set()
+
+    def mask(match):
+        if match[0].startswith("'"):
+            literals.add(match[0][1:-1].replace("''", "'").casefold())
+        return " ? " if match[0].startswith("'") else " "
+
+    syntax = re.sub(r"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/", mask, sql).replace('"', '')
+    if not re.search(r"\bcount\s*\(", syntax, re.I):
+        return False
+    columns = r"\b(?:image|command|target|action|event_id|dst_ip|dst_port)\b"
+    behavior = re.findall(r"\b(?:WHERE|ON|GROUP\s+BY)\b(.*?)(?=\b(?:WHERE|ON|GROUP\s+BY|"
+                          r"ORDER\s+BY|HAVING|LIMIT|SELECT|UNION)\b|$)", syntax, re.I | re.S)
+    if not any(re.search(columns, clause, re.I) for clause in behavior):
+        return False
     returned = {value.casefold() for value in fact if isinstance(value, str)}
-    return bool(entities & (literals | returned))
+    matched = literals | returned
+    return bool(rows) and all(matched.intersection(
+        value.casefold() for value in (row.image, path(row.image), path(row.image).rsplit("/", 1)[-1],
+                                      row.target, row.command, row.action, row.event_id, row.dst_ip,
+                                      row.dst_port, account(row.user)) if value and value != "-"
+    ) for row in rows)
+
+
+def pack_challenges(packet, challenges):
+    packet["challenges"] = []
+    effective = set()
+    for challenge in challenges:
+        ids = challenge["log_ids"]
+        packet["challenges"].append({**challenge, "log_ids": ids[:12], "total_ids": len(ids)})
+        if len(render(packet).encode("utf-8")) > VERIFIER_PACKET_BYTES:
+            packet["challenges"].pop()
+        elif challenge["challenge_level"] == "strong":
+            effective.update(ids)
+    return effective
 
 
 def incident_record_ids(anchors, observed, *, novel_session_ids=()):
@@ -910,7 +943,7 @@ class APTHunterAgent:
                 used_strong |= has_strong
         return reserved[:MAX_LEADS]
 
-    def _decide(self, packet, shown, high_structure):
+    def _decide(self, packet, shown, high_structure, *, effective_disputed=frozenset()):
         wire, aliases = short_packet(packet, shown)
         reduced_packet, reduced_shown = shrink_verifier(packet, shown)
         reduced, reduced_aliases = short_packet(reduced_packet, reduced_shown)
@@ -931,8 +964,7 @@ class APTHunterAgent:
         prompt_tokens = (len(render(wire).encode("utf-8")) + len(VERIFIER)) // 3 + 256
         costs = [model.cost(prompt_tokens, 3072) for model in (primary, secondary) if model]
         mode = os.environ.get("AGENT_VERIFIER_VOTES")
-        challenged = {i for item in packet.get("challenges", []) if item["challenge_level"] == "strong"
-                      for i in item["log_ids"]}
+        challenged = effective_disputed
 
         def vote(stage, options, model_hint=0, *, effort="low"):
             body, mapping = options
@@ -940,7 +972,7 @@ class APTHunterAgent:
                         {"role": "user", "content": render(body)}]
             with self._request_window(95 if stage == "verifier" else 75):
                 answer = self.gateway.complete(messages, [], self.budget, tier="verdict", json_mode=True,
-                    stage=stage, model_hint=model_hint, model_limit=1, output_tokens=8192,
+                    stage=stage, model_hint=model_hint, model_limit=1, output_tokens=12288,
                     effort=effort, stop_on_truncation=True)
             if answer:
                 return read_short_verdict(answer[1].get("content"), body, mapping, hints)
@@ -977,8 +1009,11 @@ class APTHunterAgent:
                 elif not verdict:
                     return revised, set()
                 else:
+                    first_only = [replace(node, supporting_log_ids=ids) for node in verdict
+                                  if (ids := [i for i in node.supporting_log_ids if i not in challenged])]
+                    merged, _ = reconcile_votes(revised, first_only)
                     _, agreed = reconcile_votes(verdict, revised)
-                    return revised, agreed
+                    return merged, agreed
         return verdict, set()
 
     def _label_tactics(self, nodes, shown):
@@ -1012,7 +1047,7 @@ class APTHunterAgent:
         with self._stage("tactics"), self._request_window(55):
             answer = self.gateway.complete(
                 [{"role": "system", "content": TACTIC_LABELER}, {"role": "user", "content": render(packet)}],
-                [], self.budget, tier="tactics", json_mode=True, stage="tactics", output_tokens=3072)
+                [], self.budget, tier="tactics", json_mode=True, stage="tactics")
             content = answer[1].get("content") if answer else None
             labels = _extract_json(content) if isinstance(content, str) else None
             if not isinstance(labels, dict):
@@ -1073,7 +1108,7 @@ class APTHunterAgent:
             if message_bytes(messages) > EXPLORER_MESSAGE_BYTES:
                 break
             available = self.budget.remaining_time(True, protect=True)
-            next_tier = "economy" if not skeptic and self.budget.projected_cost() > 17.8 else base_tier
+            next_tier = "economy" if not skeptic and self.budget.projected_cost() > .92 * self.budget.pool.cap else base_tier
             if next_tier != tier:
                 tier, model_hint = next_tier, None
             with self._request_window(available if final else available - 12):
@@ -1170,7 +1205,10 @@ class APTHunterAgent:
                 "time_min": min(times) if times else None,
                 "time_max": max(times) if times else None,
                 "search_interval": [min(times) - 3600, max(times) + 3600] if times else None,
-                "covered_tactics": sorted({t for candidate in candidates for t in candidate.node.tactic_ids}),
+                "covered_tactics": sorted({t for candidate in candidates if candidate.node.confidence == "high"
+                                            for t in candidate.node.tactic_ids}),
+                "unconfirmed_tactics": sorted({t for candidate in candidates if candidate.node.confidence == "medium"
+                                                for t in candidate.node.tactic_ids}),
                 "candidate_summaries": [candidate.rationale[:160] for candidate in candidates[:12]],
                 "anchors": [compact(row) for row in ranked[:12]],
             }
@@ -1194,6 +1232,26 @@ class APTHunterAgent:
                 return
         batch = []
         for candidate in extra:
+            for existing_batch in batches:
+                for index, (lead_id, previous) in enumerate(existing_batch):
+                    old, new = previous.node, candidate.node
+                    shared = set(old.supporting_log_ids).intersection(new.supporting_log_ids)
+                    if not shared:
+                        continue
+                    tactics = list(dict.fromkeys([*new.tactic_ids, *old.tactic_ids]))
+                    confidence = "high" if "high" in (old.confidence, new.confidence) or tactics != old.tactic_ids else old.confidence
+                    if confidence != old.confidence or set(tactics) != set(old.tactic_ids):
+                        remaining = [i for i in old.supporting_log_ids if i not in shared]
+                        # Corroboration applies only to the IDs actually revisited.
+                        upgraded = (lead_id, replace(candidate, node=replace(
+                            old, supporting_log_ids=[i for i in old.supporting_log_ids if i in shared],
+                            confidence=confidence, tactic_ids=tactics)))
+                        if remaining:
+                            existing_batch[index] = (lead_id, replace(previous, node=replace(
+                                old, supporting_log_ids=remaining)))
+                            batch.append(upgraded)
+                        else:
+                            existing_batch[index] = upgraded
             ids = [i for i in candidate.node.supporting_log_ids if i not in covered]
             if ids:
                 covered.update(ids)
@@ -1249,17 +1307,15 @@ class APTHunterAgent:
                 continue
             members, valid_cids = groups[group]
             refs = list(dict.fromkeys(cid for cid in cids if isinstance(cid, str) and cid in valid_cids))
-            if cids and not refs:
-                continue
             challenged = members & set().union(*(candidates[cid] for cid in refs)) if refs else members
             proof = proof[:320] if isinstance(proof, str) else ""
             if level == "strong":
-                if grounded_challenge(proof, receipts, [shown[i] for i in challenged]):
+                if refs and grounded_challenge(proof, receipts, [shown[i] for i in challenged]):
                     disputed.update(challenged)
                 else:
                     level = "weak"
             if level != "none":
-                challenges.append({"group_id": group, "cids": refs, "log_ids": sorted(challenged)[:12],
+                challenges.append({"group_id": group, "cids": refs, "log_ids": sorted(challenged),
                                    "challenge_level": level, "benign_hypothesis": hypothesis[:180],
                                    "sql_evidence": proof})
                 if len(challenges) == 3:
@@ -1269,6 +1325,7 @@ class APTHunterAgent:
     def _verification_packet(self, strong, batches, seen):
         packet = {"confirmed_anchors": [], "candidate_nodes": [], "storylines": [],
                   "rare_sessions": [], "records": {}}
+        evidence_budget = VERIFIER_PACKET_BYTES - VERIFIER_CHALLENGE_BYTES
         shown = {}
 
         def size():
@@ -1286,7 +1343,7 @@ class APTHunterAgent:
                 elif "detail" in view:
                     view["detail"] = view["detail"][:96]
                 packet["records"][log_id] = view
-            if size() <= min(ceiling, VERIFIER_PACKET_BYTES):
+            if size() <= min(ceiling, evidence_budget):
                 shown.update(added)
                 return True
             packet[bucket].pop()
@@ -1323,7 +1380,7 @@ class APTHunterAgent:
                         emitted.add(key)
 
         if self.graph:
-            capacity = min(VERIFIER_STORY_BYTES, max(0, VERIFIER_PACKET_BYTES - size() - 3500))
+            capacity = min(VERIFIER_STORY_BYTES, max(0, evidence_budget - size() - 3500))
             packet['storylines'] = self._story_views(capacity, concise=True)
             for view in packet['storylines']:
                 for node in view['nodes']:
@@ -1414,17 +1471,14 @@ class APTHunterAgent:
         disputed = set()
         try:
             packet, shown = self._verification_packet(strong, batches, seen)
-            challenges, disputed = self._skeptic(packet, shown)
-            packet["challenges"] = []
-            for challenge in challenges:
-                packet["challenges"].append(challenge)
-                if len(render(packet).encode("utf-8")) > VERIFIER_PACKET_BYTES:
-                    packet["challenges"].pop()
+            challenges, _ = self._skeptic(packet, shown)
+            disputed = pack_challenges(packet, challenges)
         except (TimeoutError, ValueError):
             packet = None
         with self._stage("verifier"):
             try:
-                verdict, agreed = self._decide(packet, shown, high_structure or high_statistics) if packet else (None, set())
+                verdict, agreed = self._decide(packet, shown, high_structure or high_statistics,
+                                               effective_disputed=disputed) if packet else (None, set())
             except (TimeoutError, ValueError):
                 verdict, agreed = None, set()
             self.verifier_succeeded = verdict is not None

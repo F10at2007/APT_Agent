@@ -170,6 +170,9 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozense
         return []
     rows = graph.rows
     selected = {i for node in nodes for i in node.supporting_log_ids}
+    missing = selected - rows.keys()
+    engine = getattr(graph, "engine", None)
+    extra_rows = {row.log_id: row for row in engine.by_ids(missing)} if missing and engine else {}
     groups = novel_groups(graph, strong_ids)
     artifacts = {i for a, b, kind in graph._edge_set if kind in ARTIFACT_EDGES for i in (a, b)}
     protected = _bounded_closure(graph, artifacts | strong_ids, set())
@@ -199,14 +202,24 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozense
     for node in nodes:
         keep = []
         for i in node.supporting_log_ids:
-            if i in strong_ids:
+            if i not in rows and i not in extra_rows:
+                rejected[i] = "unknown_record"
+            elif i in extra_rows:
+                if i in blocked:
+                    rejected[i] = "periodic"
+                elif i in disputed:
+                    rejected[i] = "skeptic_strong"
+                elif (i in strong_ids or i in agreed or not core
+                      or extra_rows[i].canonical_host in hosts or (fallback and node.confidence == "high")):
+                    keep.append(i)
+                else:
+                    rejected[i] = "independent_host"
+            elif i in strong_ids:
                 keep.append(i)
             elif i in blocked:
                 rejected[i] = "periodic"
             elif i in disputed:
                 rejected[i] = "skeptic_strong"
-            elif i not in rows:
-                continue
             elif fallback and not (artifacts or groups) and node.confidence == "high":
                 keep.append(i)
             elif not core:

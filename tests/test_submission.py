@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from threading import Barrier, Event, Thread
 from unittest import TestCase
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from unittest.mock import patch
 import httpx
 
 from submission_agent.agent import (APTHunterAgent, Candidate, INITIAL_CONTEXT_ROWS, Lead, TACTIC_LABELER, compact_history,
-                                    grounded_challenge,
+                                    grounded_challenge, pack_challenges,
                                     incident_record_ids, message_bytes, read_nodes, read_short_verdict,
                                     reconcile_votes, render, short_packet, shrink_verifier)
 from submission_agent.closure import ARTIFACT_EDGES, novel_groups, resolve
@@ -72,7 +73,7 @@ class V11RegressionTests(TestCase):
                 engine._insert(list(map(ROW_VALUES, events)))
                 chosen = dict(expected)
                 if name == "web":
-                    chosen.update({"admin-00": "TA0008", "health-00": "TA0011"})
+                    chosen["admin-00"] = "TA0008"
                 alerts = [Alert(event, 8 if event.log_id == "web-entry" else 6,
                                 (chosen[event.log_id],), ("synthetic telemetry",))
                           for event in events if event.log_id in chosen]
@@ -100,8 +101,8 @@ class V11RegressionTests(TestCase):
                                              for event in group["events"])), None)
                         if group and not any(message["role"] == "tool" for message in messages):
                             observed.append("query_sql")
-                            query = ("SELECT canonical_host, count(*) FROM logs "
-                                     "WHERE canonical_host='maintenance.lab' GROUP BY 1")
+                            query = ("SELECT action, count(*) FROM logs "
+                                     "WHERE canonical_host='maintenance.lab' AND action='login' GROUP BY action")
                             return {"choices": [{"message": {"tool_calls": [{"id": "baseline", "type": "function",
                                 "function": {"name": "query_sql", "arguments": render({"sql": query})}}]}}],
                                 "usage": {"prompt_tokens": 30, "completion_tokens": 10}}
@@ -247,15 +248,112 @@ class V11RegressionTests(TestCase):
 
     def test_skeptic_receipts_require_exact_scoped_sql_facts(self):
         event = row("item", "security", action="login", user="operator")
-        sql = "SELECT canonical_host, count(*) FROM logs WHERE canonical_host='node.lab' GROUP BY 1"
-        receipts = {"q1": (sql, [["node.lab", 12]])}
-        for claim, expected in (('q1: ["node.lab",12]', True), ('q1: ["node.lab",13]', False),
-                                ('q9: ["node.lab",12]', False), ("12 regular logins", False)):
+        sql = "SELECT action, count(*) FROM logs WHERE action='login' GROUP BY action"
+        receipts = {"q1": (sql, [["login", 12], ["login", 2]]),
+                    "q2": ("SELECT canonical_host,count(*) FROM logs GROUP BY canonical_host", [["node.lab", 100]])}
+        for claim, expected in (('q1: ["login",12]', True), ('q1: ["login",13]', False),
+                                ('q1: ["login",2]', False), ('q2: ["node.lab",100]', False),
+                                ('q9: ["login",12]', False), ("12 regular logins", False)):
             self.assertEqual(grounded_challenge(claim, receipts, [event]), expected)
-        self.assertFalse(grounded_challenge('q1: ["node.lab",12]', {},
-                                             [event]))
-        self.assertFalse(grounded_challenge('q1: ["node.lab",12]', receipts,
-                                             [replace(event, canonical_host="other.lab")]))
+        self.assertFalse(grounded_challenge('q1: ["login",12]', {}, [event]))
+        self.assertFalse(grounded_challenge('q1: ["login",12]', receipts, [replace(event, action="create")]))
+
+    def test_strong_skeptic_requires_candidate_refs(self):
+        event = row("item", "security", action="login")
+        agent = APTHunterAgent(None, None, BudgetPool().allocate(1))
+        packet = {"candidate_nodes": [{"cid": "c1", "supporting_log_ids": ["item"]}]}
+        receipts = {"q1": ("SELECT action,count(*) FROM logs GROUP BY action", [["login", 3]])}
+        claim = {"group_id": "g1", "challenge_level": "strong", "benign_hypothesis": "Routine login",
+                 "sql_evidence": 'q1: ["login",3]'}
+        for refs, level in (([], "weak"), (["invalid"], "weak"), (["c1"], "strong")):
+            with patch.object(agent, "_investigate", return_value=([{**claim, "cids": refs}], {}, receipts)):
+                challenges, _ = agent._skeptic(packet, {"item": event})
+            self.assertEqual(challenges[0]["challenge_level"], level)
+            self.assertEqual(pack_challenges(packet, challenges), {"item"} if level == "strong" else set())
+
+    def test_challenge_budget_preserves_full_ids_only_for_packed_items(self):
+        ids = [f"id-{i}" for i in range(20)]
+        rows = {i: row(i, "security", ts=1, action="login") for i in ids}
+        packet = {"records": {}, "candidate_nodes": [
+            {"cid": "c1", "supporting_log_ids": [ids[-1]], "tactic_ids": []},
+            {"cid": "c2", "supporting_log_ids": ["independent"], "tactic_ids": []}]}
+        rows["independent"] = row("independent", "security", ts=2, action="login")
+        challenge = {"cids": ["c1"], "log_ids": ids, "challenge_level": "strong"}
+        effective = pack_challenges(packet, [challenge, {**challenge, "log_ids": ["excluded"], "note": "x"*28000}])
+        self.assertEqual(effective, set(ids))
+        self.assertNotIn(ids[-1], packet["challenges"][0]["log_ids"])
+        self.assertEqual(packet["challenges"][0]["total_ids"], 20)
+        gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4"]'))
+        agent = APTHunterAgent(None, gateway, BudgetPool().allocate(1))
+        with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "auto"}), patch.object(
+                gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1","c2"]}'}),
+                                                  (1, {"content": '{"keep":[]}'})]) as complete:
+            verdict, _ = agent._decide(packet, rows, False, effective_disputed=effective)
+        self.assertEqual(complete.call_count, 2)
+        self.assertEqual([node.supporting_log_ids for node in verdict], [["independent"]])
+
+    def test_sql_visible_graph_external_record_survives_agreed_verdict(self):
+        event = row("outside", "bash", action="command")
+        with LogEngine(Path(".")) as engine:
+            engine._insert([ROW_VALUES(event)])
+            graph = ProvenanceGraph(engine, [])
+            agent = APTHunterAgent(engine, None, BudgetPool().allocate(1), graph=graph)
+            seen = {}
+            agent._tool("query_sql", {"sql": "SELECT log_id FROM logs"}, seen, 4000)
+            self.assertIn("outside", seen)
+            self.assertNotIn("outside", graph.rows)
+            node = EvidenceNode(["outside"], ["TA0002"], "high")
+            self.assertEqual(resolve(graph, [node], set(), agreed={"outside"})[0].supporting_log_ids, ["outside"])
+            self.assertEqual(resolve(graph, [node], set(), agreed={"outside"}, challenged={"outside"}), [])
+
+    def test_gap_upgrades_medium_candidate_for_fallback(self):
+        event = row("one", "security", ts=1, action="login")
+        agent = APTHunterAgent(None, None, BudgetPool().allocate(1))
+        old = Candidate(EvidenceNode(["one"], ["TA0002"], "medium"), "Tentative")
+        new = Candidate(EvidenceNode(["one"], ["TA0008"], "high"), "Confirmed by another source")
+        batches = [[("lead", old)]]
+        with patch.object(agent, "_investigate", return_value=([new], {"one": event}, {})) as search:
+            agent._hunt([], batches, {"one": event}, True)
+        self.assertEqual(search.call_args.args[0]["covered_tactics"], [])
+        self.assertEqual(search.call_args.args[0]["unconfirmed_tactics"], ["TA0002"])
+        self.assertEqual(batches[0][0][1].node.confidence, "high")
+        self.assertEqual(batches[0][0][1].node.tactic_ids, ["TA0008", "TA0002"])
+        self.assertEqual(batches[0][0][1].rationale, new.rationale)
+
+    def test_queue_uses_remaining_request_window(self):
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        now = [0.]
+        budget = BudgetPool(clock=lambda: now[0]).allocate(1)
+        budget.request_deadline = 5
+
+        def wait_for_occupied_slot(*, timeout):
+            self.assertEqual(timeout, 5)
+            now[0] += timeout
+            return False
+
+        with patch.object(gateway._semaphore, "acquire", side_effect=wait_for_occupied_slot), \
+                patch.object(gateway, "send") as send:
+            self.assertIsNone(gateway.complete([], [], budget, tier="verdict"))
+        send.assert_not_called()
+        self.assertEqual(budget.remaining_time(True), 0)
+
+    def test_full_gateway_queue_times_out_before_sending(self):
+        with patch.dict(os.environ, {"AGENT_MAX_INFLIGHT": "1"}):
+            gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        budget = BudgetPool().allocate(1)
+
+        def queued_request():
+            budget.request_deadline = time.monotonic() + .05
+            return gateway.complete([], [], budget, tier="verdict")
+
+        self.assertTrue(gateway._semaphore.acquire(timeout=1))
+        try:
+            with patch.object(gateway, "send") as send, ThreadPoolExecutor(max_workers=1) as workers:
+                request = workers.submit(queued_request)
+                self.assertIsNone(request.result(timeout=1))
+                send.assert_not_called()
+        finally:
+            gateway._semaphore.release()
 
     def test_economy_routing_and_sequential_optional_cutoffs(self):
         gateway = Gateway("http://localhost", "test", parse_models(
@@ -263,7 +361,8 @@ class V11RegressionTests(TestCase):
         self.assertEqual(gateway.routes["skeptic"][0].name, "glm-5.3-flash")
         self.assertEqual(gateway.routes["hunter"][0].name, "deepseek-v4.1-flash")
         self.assertEqual(gateway.routes["economy"][0].name, "glm-5.3-flash")
-        budget = BudgetPool(cap=19, scene_count=21, spent=17.9).allocate(1)
+        budget = BudgetPool(cap=2.7, scene_count=3, spent=2.5).allocate(1)
+        self.assertFalse(budget.admits_second_vote(0, .01))
         agent = APTHunterAgent(None, gateway, budget)
         with patch.object(gateway, "complete", return_value=(0, {"content": '{"nodes":[]}'})) as complete:
             agent._investigate({}, {}, "test", stage="gap", steps=1)
@@ -415,7 +514,7 @@ class V10RegressionTests(TestCase):
                 agent._decide({"candidate_nodes": [], "records": {}}, {}, False)
                 self.assertEqual(complete.call_count, expected)
                 self.assertEqual([item[0] for item in order], list(range(expected)))
-                self.assertTrue(all(call.kwargs["output_tokens"] == 8192 for call in complete.call_args_list))
+                self.assertTrue(all(call.kwargs["output_tokens"] == 12288 for call in complete.call_args_list))
                 self.assertAlmostEqual(order[0][1], 95, delta=1)
                 if expected == 2:
                     self.assertAlmostEqual(order[1][1], 75, delta=1)
@@ -1260,7 +1359,7 @@ class BudgetTests(TestCase):
             self.assertEqual(route, "/v1/chat/completions")
             self.assertEqual(body["reasoning_effort"], "low")
             self.assertNotIn("thinking", body)
-        self.assertEqual([body["max_tokens"] for body in decisions + tactics], [8192, 8192, 3072])
+        self.assertEqual([body["max_tokens"] for body in decisions + tactics], [12288, 12288, 8192])
 
     def test_runner_processes_scenarios_concurrently_before_marking_done(self):
         gate = Barrier(2, timeout=5)
