@@ -197,11 +197,11 @@ class SceneBudget:
 
     def projected_cost(self, extra=0.0):
         with self.pool.lock, self._lock:
-            observed = self.pool.spent + self.pool.in_flight + extra
+            base = self.pool.spent + self.pool.in_flight
             started = max(1, self.pool.started_scenes, self.pool.scene_count - self.remaining_scenes + 1)
             remaining = max(0, self.pool.scene_count - started)
-            per_scene = max(observed / started, self.spent + self._in_flight + extra)
-            return observed + per_scene * remaining
+            per_scene = max(base / started, self.spent + self._in_flight)
+            return base + extra + per_scene * remaining
 
     def admits_second_vote(self, first_cost, second_cost):
         with self.pool.lock, self._lock:
@@ -358,14 +358,13 @@ class Gateway:
         return body
 
     @staticmethod
-    def _reservation(model, body, tier):
+    def _reservation(model, body):
         prompt = max(128, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 2 + 256)
-        output = 6144 if tier in {"verdict", "strong"} else RESERVE_OUTPUT_TOKENS
-        return prompt, model.cost(prompt, min(body["max_tokens"], output))
+        return prompt, model.cost(prompt, body["max_tokens"])
 
     def reserve_cost(self, model, messages, *, tier, output_tokens, effort=None, tools=(), json_mode=True):
         body = self._request_body(model, messages, tools, json_mode, tier, output_tokens, effort)
-        return self._reservation(model, body, tier)[1]
+        return self._reservation(model, body)[1]
 
     def complete(self, messages, tools, budget, model_hint=None, json_mode=False, *, tier="fast", stage=None,
                  effort=None, single_attempt=False, model_limit=None, truncation_retry_seconds=None,
@@ -394,7 +393,7 @@ class Gateway:
                 headers = {}
                 truncated = False
                 backoff = False
-                reserved_prompt, reserve = self._reservation(model, body, tier)
+                reserved_prompt, reserve = self._reservation(model, body)
                 fast_slot = False
                 if tier in {"fast", "economy", "hunter", "skeptic"}:
                     fast_slot = self._fast_slots.acquire(timeout=budget.remaining_time(True, protect))

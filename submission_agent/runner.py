@@ -36,8 +36,6 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
         by_id = {alert.row.log_id: alert for alert in alerts}
         by_id.update((alert.row.log_id, alert) for alert in strong)
         alerts = sorted(by_id.values(), key=lambda alert: (-alert.score, alert.row.log_id))
-        graph = ProvenanceGraph(engine, alerts, budget.check)
-        storylines = graph.storylines()
         scores = {alert.row.log_id: alert.score for alert in alerts}
         strong_ids = {alert.row.log_id for alert in strong}
         prediction_options = {
@@ -55,11 +53,13 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
         prediction = build_prediction(engine, fallback, scores, index_ids, budget.check, **prediction_options)
         checkpoint(prediction)
         if gateway.models:
-            agent = APTHunterAgent(engine, gateway, budget, graph=graph, storylines=storylines)
+            agent = None
             try:
+                graph = ProvenanceGraph(engine, alerts, budget.check)
+                agent = APTHunterAgent(engine, gateway, budget, graph=graph, storylines=graph.storylines())
                 nodes = agent.run(alerts, strong, retained=fallback,
                                   preceding_login_ids=prediction_options["preceding_login_ids"])
-                if nodes and budget.remaining_time():
+                if (nodes or agent.verifier_succeeded) and budget.remaining_time():
                     updated = build_prediction(
                         engine, nodes, scores, index_ids, budget.check, closed=True, **prediction_options,
                     )
@@ -67,6 +67,15 @@ def analyze(index_path, data_dir, gateway, budget, checkpoint=lambda prediction:
                     prediction = updated
             except Exception as error:
                 print(f"[runner] investigation_error={type(error).__name__}", file=sys.stderr)
+            # A late timeout can leave the rule checkpoint as the final answer.
+            if agent and agent.excluded_ids.intersection(prediction["physical_id_set"]):
+                excluded = agent.excluded_ids
+                prediction = {
+                    "physical_id_set": [i for i in prediction["physical_id_set"] if i not in excluded],
+                    "ta_physical_ids": {ta: kept for ta, ids in prediction["ta_physical_ids"].items()
+                                        if (kept := [i for i in ids if i not in excluded])},
+                }
+                checkpoint(prediction)
     validate_prediction(prediction, index_ids)
     return prediction, count
 
@@ -123,11 +132,12 @@ def main():
         budget = pool.allocate(len(indexes) - number, concurrency)
         started = time.monotonic()
         target = answer_root / name / "predict.json"
-        saved = [empty_prediction()]
+        saved = None
 
         def checkpoint(result):
+            nonlocal saved
             write_prediction(target, result)
-            saved[0] = result
+            saved = result
 
         try:
             # Replace any stale output before analysis. Save the rule result
@@ -138,12 +148,20 @@ def main():
         except Exception as error:
             failures += 1
             print(f"[runner] scenario={name} error={type(error).__name__}", file=sys.stderr)
-            prediction, count = saved[0], 0
+            prediction, count = saved or empty_prediction(), 0
         try:
-            write_prediction(target, prediction)
+            if prediction != saved:
+                checkpoint(prediction)
         except OSError as error:
             failures += 1
             print(f"[runner] scenario={name} write_error={type(error).__name__}", file=sys.stderr)
+        try:
+            ready = saved is not None and json.loads(target.read_text(encoding="utf-8")) == saved
+        except (OSError, ValueError):
+            ready = False
+        if not ready:
+            failures += 1
+            print(f"[runner] scenario={name} incomplete_output", file=sys.stderr)
         usage = budget.counters
         stages = {
             stage: {**(asdict(budget.stages[stage]) if stage in budget.stages else {}),
@@ -163,12 +181,14 @@ def main():
             f"model_tokens={json.dumps(model_tokens, separators=(',', ':'))}",
             file=sys.stderr,
         )
-        return failures
+        return failures, ready
 
     with ThreadPoolExecutor(max_workers=concurrency) as workers:
         jobs = [workers.submit(run_scenario, number, index) for number, index in enumerate(indexes)]
-        failures = sum(job.result() for job in jobs)
-    done.write_bytes(b"")
+        outcomes = [job.result() for job in jobs]
+    failures = sum(count for count, _ in outcomes)
+    if all(ready for _, ready in outcomes):
+        done.write_bytes(b"")
     return int(bool(failures))
 
 

@@ -36,6 +36,73 @@ TRAIN = Path(__file__).resolve().parents[1] / "data" / "train"
 
 
 class V11RegressionTests(TestCase):
+    def test_audit_drop_survives_retained_evidence_and_termination_expansion(self):
+        start = row("pr-start", "ecar", action="create", ts=1, pid="12", image="/opt/demo")
+        stop = replace(start, log_id="pr-stop", action="terminate", ts=2)
+        alert = Alert(start, 8, ("TA0002",), ())
+        gateway = Gateway("http://localhost", "test", parse_models('["glm-5.3","hy4"]'))
+        events = {r.log_id: r for r in (start, stop)}
+        packet = {"records": {}, "candidate_nodes": [
+            {"cid": "c1", "supporting_log_ids": list(events), "tactic_ids": ["TA0002"]}]}
+        retained = EvidenceNode([stop.log_id], ["TA0002"], "high")
+        with LogEngine(Path(".")) as engine:
+            engine._insert(list(map(ROW_VALUES, events.values())))
+            graph = ProvenanceGraph(engine, [alert])
+            agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph)
+            with (patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}),
+                  patch.object(agent, "_triage", return_value=[]),
+                  patch.object(agent, "_fallback_leads", return_value=[]),
+                  patch.object(agent, "_hunt"),
+                  patch.object(agent, "_verification_packet", return_value=(packet, events)),
+                  patch.object(agent, "_skeptic", return_value=([], set())),
+                  patch.object(agent, "_label_tactics", side_effect=lambda nodes, _: nodes),
+                  patch.object(gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1"]}'}),
+                      (1, {"content": '{"keep":["c1"],"drop_ids":{"c1":["n2"]}}'})])):
+                nodes = agent.run([alert], [], retained=[retained])
+            prediction = build_prediction(engine, nodes, {}, set(events), closed=True)
+            self.assertEqual(prediction["physical_id_set"], [start.log_id])
+            self.assertEqual(prediction["ta_physical_ids"], {"TA0002": [start.log_id]})
+
+    def test_skeptic_requires_membership_in_the_counted_behavior_and_account(self):
+        login = row("login", "security", action="login", user="operator")
+        reads = [replace(login, log_id=f"read-{i}", action="read") for i in range(3)]
+        with LogEngine(Path(".")) as engine:
+            engine._insert(list(map(ROW_VALUES, [login, *reads])))
+            for sql in ('SELECT action AS behavior, "user", count(*) FROM logs GROUP BY action,"user"',
+                        """SELECT "user", count(*) FROM logs WHERE action='read' GROUP BY "user" """):
+                result = engine.query_sql(sql)
+                fact = next(r for r in result["rows"] if r[-1] == 3)
+                receipt = {"q": (sql, result["columns"], result["rows"])}
+                proof = "q:" + render(fact)
+                self.assertTrue(grounded_challenge(proof, receipt, reads))
+                self.assertFalse(grounded_challenge(proof, receipt, [login, *reads]))
+                self.assertFalse(grounded_challenge(proof, receipt, [replace(reads[0], user="other")]))
+
+    def test_verdict_reserves_the_entire_allowed_completion(self):
+        messages = [{"role": "user", "content": "synthetic"}]
+        gateway = Gateway("http://localhost", "test", parse_models("hy4"))
+        model = gateway.routes["verdict"][0]
+        reserve = gateway.reserve_cost(model, messages, tier="verdict", output_tokens=12288)
+        reply = {"choices": [{"message": {"content": "{}"}}],
+                 "usage": {"prompt_tokens": 50, "completion_tokens": 12288}}
+        for cap, admitted in ((.11362, False), (reserve, True)):
+            budget = BudgetPool(cap=cap).allocate(1)
+            with patch.object(gateway, "send", return_value=reply) as send:
+                result = gateway.complete(messages, [], budget, tier="verdict", stage="verifier",
+                                          output_tokens=12288, json_mode=True)
+            self.assertEqual(result is not None, admitted)
+            self.assertEqual(send.call_count, int(admitted))
+            self.assertLessEqual(budget.spent, cap)
+            if admitted:
+                self.assertEqual(send.call_args.args[0]["max_tokens"], 12288)
+                self.assertEqual(budget.spent, model.cost(50, 12288))
+
+    def test_admits_second_vote_across_21_scenes_does_not_multiply_extra(self):
+        admitted_pool = BudgetPool(cap=19, scene_count=21, spent=0.50)
+        self.assertTrue(admitted_pool.allocate(21).admits_second_vote(0.0, 0.31))
+        rejected_pool = BudgetPool(cap=19, scene_count=21, spent=0.80)
+        self.assertFalse(rejected_pool.allocate(21).admits_second_vote(0.0, 0.31))
+
     def test_audit_explicit_candidate_drop_survives_merge(self):
         rows = {i: row(i, "security", action="login") for i in ("a", "b")}
         packet = {"records": {}, "candidate_nodes": [
@@ -45,9 +112,10 @@ class V11RegressionTests(TestCase):
         with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "2"}), patch.object(
                 gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1"]}'}),
                 (1, {"content": '{"keep":["c1"],"drop_ids":{"c1":["b"]}}'})]):
-            verdict, agreed, disputed = agent._decide(packet, rows, False)
+            verdict, agreed, disputed, excluded = agent._decide(packet, rows, False)
         self.assertEqual([node.supporting_log_ids for node in verdict], [["a"]])
         self.assertEqual(agreed, {"a"})
+        self.assertEqual(excluded, {"b"})
         self.assertFalse(disputed)
         wire, aliases = short_packet(packet, rows)
         for add, dropped in (([], {"b"}), (["n2"], set())):
@@ -102,7 +170,7 @@ class V11RegressionTests(TestCase):
             agent = APTHunterAgent(engine, gateway, BudgetPool().allocate(1), graph=graph)
             with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "auto"}), patch.object(
                     gateway, "complete", side_effect=[None, (0, {"content": '{"keep":["c1"]}'})]) as send:
-                verdict, agreed, active = agent._decide(packet, rows, True, effective_disputed=full,
+                verdict, agreed, active, excluded = agent._decide(packet, rows, True, effective_disputed=full,
                                                         challenge_map=mapping)
             audit = json.loads(send.call_args.args[0][1]["content"])
             self.assertEqual(len(audit["challenges"]), 1)
@@ -113,7 +181,7 @@ class V11RegressionTests(TestCase):
                   patch.object(agent, "_verification_packet", return_value=(packet, rows)),
                   patch.object(agent, "_skeptic", return_value=([
                       {**challenge, "log_ids": list(rows)}], set(rows))),
-                  patch.object(agent, "_decide", return_value=(verdict, agreed, active)),
+                  patch.object(agent, "_decide", return_value=(verdict, agreed, active, excluded)),
                   patch.object(agent, "_label_tactics", side_effect=lambda nodes, _: nodes),
                   patch("submission_agent.agent.resolve", wraps=resolve) as close):
                 output = agent.run(list(graph.alerts.values()), [])
@@ -398,7 +466,7 @@ class V11RegressionTests(TestCase):
         with patch.dict(os.environ, {"AGENT_VERIFIER_VOTES": "auto"}), patch.object(
                 gateway, "complete", side_effect=[(0, {"content": '{"keep":["c1","c2"]}'}),
                                                   (1, {"content": '{"keep":[]}'})]) as complete:
-            verdict, _, _ = agent._decide(packet, rows, False, effective_disputed=effective)
+            verdict, _, _, _ = agent._decide(packet, rows, False, effective_disputed=effective)
         self.assertEqual(complete.call_count, 2)
         self.assertEqual([node.supporting_log_ids for node in verdict], [["independent"]])
 
@@ -768,7 +836,7 @@ class V10RegressionTests(TestCase):
                     node = self.node("primary")
                     with patch.object(agent, "_triage", return_value=[]), \
                          patch.object(agent, "_fallback_leads", return_value=[]), \
-                         patch.object(agent, "_decide", return_value=(None, set(), set())), \
+                         patch.object(agent, "_decide", return_value=(None, set(), set(), set())), \
                          patch.object(gateway, "complete", return_value=(0, {"content": render({
                              "c1": {"primary": "TA0005"}})})) as complete:
                         result = agent.run([alert], [alert], retained=[node])
@@ -1282,7 +1350,8 @@ class BudgetTests(TestCase):
                     "choices": [{"message": {"content": "{}"}}]}
 
         gateway = Gateway("https://example.test", "test", parse_models("deepseek-v4.1-flash"), send=send)
-        pool = BudgetPool(cap=.05)
+        reserve = gateway.reserve_cost(gateway.models[0], [], tier="fast", output_tokens=8192, json_mode=False)
+        pool = BudgetPool(cap=reserve * 1.5)
         first, second = pool.allocate(1), pool.allocate(1)
         with ThreadPoolExecutor(max_workers=1) as worker:
             pending = worker.submit(gateway.complete, [], [], first)
@@ -1538,9 +1607,10 @@ class BudgetTests(TestCase):
         anchor = row('pr-real', 'ecar', ts=100, action='create', pid='11')
         fallback = {'ta_physical_ids': {'TA0002': ['pr-real']}, 'physical_id_set': ['pr-real']}
         checkpoints = []
+        events = []
 
-        def investigate(alerts, strong):
-            self.assertEqual(checkpoints, [fallback])
+        def investigate(alerts, strong, *, retained, preceding_login_ids):
+            events.append(("investigate", list(checkpoints)))
             raise ValueError('Malformed upstream response')
 
         with tempfile.TemporaryDirectory() as temp:
@@ -1554,11 +1624,68 @@ class BudgetTests(TestCase):
                     patch.object(runner_mod, 'strong_signals', return_value=[alert]), \
                     patch.object(runner_mod, 'build_prediction', return_value=fallback), \
                     patch.object(runner_mod, 'APTHunterAgent') as agent:
+                agent.return_value.excluded_ids = set()
                 agent.return_value.run.side_effect = investigate
                 result, count = runner_mod.analyze(index, root / 'data',
                     Gateway('https://example.test', 'k', parse_models('hy4-flash')),
                     BudgetPool().allocate(1), checkpoints.append)
+            agent.return_value.run.assert_called_once()
+            self.assertEqual(events, [("investigate", [fallback])])
+            self.assertEqual(checkpoints, [fallback])
             self.assertEqual((result, count), (fallback, 1))
+
+    def test_done_requires_readable_predictions_from_this_run(self):
+        from submission_agent import runner
+        for failure in ("unwritable", "stale", "truncated"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                scene = root / "data" / "scene"
+                scene.mkdir(parents=True)
+                (scene / "Label_Index.json").write_text("{}")
+                answers = root / "answers"
+                target = answers / "scene" / "predict.json"
+                target.parent.mkdir(parents=True)
+                (answers / "done.txt").touch()
+                if failure == "stale":
+                    target.write_text(json.dumps(empty_prediction()))
+
+                def fail_write(path, _prediction):
+                    if failure == "truncated":
+                        path.write_text("{")
+                        return
+                    raise OSError("write failed")
+
+                with (patch.dict(os.environ, {"DATA_PATH": str(scene.parent), "ANSWER_PATH": str(answers),
+                                              "OPENAI_MODEL": "[]"}),
+                      patch.object(runner, "write_prediction", side_effect=fail_write)):
+                    self.assertEqual(main(), 1)
+                self.assertFalse((answers / "done.txt").exists())
+
+    def test_rule_checkpoint_precedes_graph_and_offline_skips_it(self):
+        from submission_agent import runner
+        anchor = row("pr-real", "ecar", action="create", ts=1)
+        alert = Alert(anchor, 11, ("TA0002",), ())
+        expected = {"physical_id_set": ["pr-real"], "ta_physical_ids": {"TA0002": ["pr-real"]}}
+        for online in (False, True):
+            checkpoints = []
+            at_graph = []
+
+            def fail_graph(*_):
+                at_graph.append(list(checkpoints))
+                raise TimeoutError("test graph deadline")
+
+            with (patch.object(runner, "grouped_index", return_value={"file": {1: "pr-real"}}),
+                  patch.object(runner, "LogEngine"),
+                  patch.object(runner, "detect", return_value=[alert]),
+                  patch.object(runner, "strong_signals", return_value=[alert]),
+                  patch.object(runner, "build_prediction", return_value=expected),
+                  patch.object(runner, "ProvenanceGraph", side_effect=fail_graph) as graph):
+                gateway = Gateway("http://localhost", "test", parse_models("hy4") if online else [])
+                result, count = runner.analyze(None, None, gateway, BudgetPool().allocate(1), checkpoints.append)
+            self.assertEqual((result, count), (expected, 1))
+            self.assertEqual(checkpoints, [expected])
+            self.assertEqual(graph.call_count, int(online))
+            self.assertEqual(at_graph, [[expected]] if online else [])
 
     def test_empty_tools_omitted_and_json_mode_fallback(self):
         requests = []

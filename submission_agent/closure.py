@@ -164,10 +164,11 @@ def incident_components(graph, selected, *, group_hosts=False):
     return list(components.values())
 
 
-def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozenset(), fallback=False,
+def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozenset(), excluded=frozenset(), fallback=False,
             check=lambda: None, preceding_login_ids=frozenset()):
     if not nodes:
         return []
+    strong_ids = strong_ids - excluded
     rows = graph.rows
     selected = {i for node in nodes for i in node.supporting_log_ids}
     missing = selected - rows.keys()
@@ -184,8 +185,8 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozense
                 WEB_ATTACK.search(row.target or row.command or row.detail))
     if not fallback:
         core.update(i for i in selected if i in graph.alerts and graph.alerts[i].score >= 8)
-    core.difference_update(disputed)
-    blocked = _periodic_decoys(graph, core, check)
+    core.difference_update(disputed | excluded)
+    blocked = _periodic_decoys(graph, core, check) | excluded
     available = selected - blocked - disputed
     # A corroborated verdict can establish its own incident before host filtering.
     core.update(available & agreed)
@@ -202,7 +203,9 @@ def resolve(graph, nodes, strong_ids, *, agreed=frozenset(), challenged=frozense
     for node in nodes:
         keep = []
         for i in node.supporting_log_ids:
-            if i not in rows and i not in extra_rows:
+            if i in excluded:
+                rejected[i] = "verifier_drop"
+            elif i not in rows and i not in extra_rows:
                 rejected[i] = "unknown_record"
             elif i in extra_rows:
                 if i in blocked:

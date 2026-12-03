@@ -13,7 +13,7 @@ from .closure import ARTIFACT_EDGES, incident_components, novel_groups, resolve,
 from .corroboration import NETWORK_ACTIONS, account, expand, process_start, same_action, shared_value
 from .detection import Alert, path
 from .gateway import STRONG_REQUEST_SECONDS
-from .log_engine import FILTERS, INVALID_LOGON_IDS, compact, session_bootstrap
+from .log_engine import COLUMNS, FILTERS, INVALID_LOGON_IDS, compact, session_bootstrap
 from .orchestrator import cluster_alerts
 from .prediction import EvidenceNode
 from .provenance import ENTRY
@@ -87,7 +87,8 @@ SKEPTIC = EVIDENCE_RULE + SQL_GUIDE + (
     "Use observed evidence to distinguish exact repeated behavior from generic account or host activity. "
     "For a strong challenge use a scoped aggregate query with COUNT(*) AS occurrences and quote its exact result as "
     "'q1: [row as JSON]' using the receipt returned by query_sql. Filter or group by behavior such as "
-    "action, image, command or target. Include the specific candidate IDs and show at least three "
+    "action, image, command or target. For strong evidence use a single logs table, project all group keys, "
+    "and use simple equality filters joined by AND. Include the specific candidate IDs and show at least three "
     "occurrences of that behavior. Use weak for host totals or insufficient evidence. "
     'Return {"challenges":[{"group_id":"g1","cids":["c4"],"challenge_level":"strong|weak|none",'
     '"benign_hypothesis":"one sentence","sql_evidence":"q1: [exact row]"}]}.'
@@ -369,34 +370,83 @@ def grounded_challenge(proof, receipts, rows):
     statements = tree.get("statements", [])
     if len(statements) != 1:
         return False
-    projection = statements[0]["node"].get("select_list", [])
+    query = statements[0]["node"]
+    source = query.get("from_table") or {}
+    if (not rows or source.get("type") != "BASE_TABLE" or source.get("table_name", "").lower() != "logs"
+            or query.get("cte_map", {}).get("map") or source.get("column_name_alias")
+            or query.get("aggregate_handling") != "STANDARD_HANDLING"):
+        return False
+    projection = query.get("select_list", [])
     if len(projection) != len(columns) or any(expr["class"] == "STAR" for expr in projection):
         return False
-    if not any(expr["class"] == "FUNCTION" and expr.get("function_name") in {"count", "count_star"}
-               and type(fact[idx]) is int and fact[idx] >= 3 for idx, expr in enumerate(projection)):
-        return False
-    literals = set()
 
-    def mask(match):
-        if match[0].startswith("'"):
-            literals.add(match[0][1:-1].replace("''", "'").casefold())
-        return " ? " if match[0].startswith("'") else " "
+    def field(expr):
+        names = expr.get("column_names", [])
+        if expr["class"] == "COLUMN_REF" and names and names[-1].lower() in COLUMNS:
+            return names[-1].lower()
+        return None
 
-    syntax = re.sub(r"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/", mask, sql).replace('"', '')
-    if not re.search(r"\bcount\s*\(", syntax, re.I):
+    def counts_candidates(expr):
+        if (expr.get("function_name") not in {"count", "count_star"} or expr["class"] != "FUNCTION"
+                or expr.get("filter")):
+            return False
+        args = expr["children"]
+        if not args:
+            return True
+        if len(args) != 1:
+            return False
+        arg = args[0]
+        if arg["class"] == "CONSTANT":
+            return not arg["value"]["is_null"]
+        name = field(arg)
+        return name is not None and all(getattr(row, name) is not None for row in rows)
+
+    if not any(type(value) is int and value >= 3 and counts_candidates(expr)
+               for expr, value in zip(projection, fact)):
         return False
-    columns = r"\b(?:image|command|target|action|event_id|dst_ip|dst_port)\b"
-    behavior = re.findall(r"\b(?:WHERE|ON|GROUP\s+BY)\b(.*?)(?=\b(?:WHERE|ON|GROUP\s+BY|"
-                          r"ORDER\s+BY|HAVING|LIMIT|SELECT|UNION)\b|$)", syntax, re.I | re.S)
-    if not any(re.search(columns, clause, re.I) for clause in behavior):
+
+    # Every group key must identify this receipt row. Bind aliases to source fields.
+    groups = query.get("group_expressions", [])
+    if groups and query.get("group_sets") != [list(range(len(groups)))]:
         return False
-    returned = {value.casefold() for value in fact if isinstance(value, str)}
-    matched = literals | returned
-    return bool(rows) and all(matched.intersection(
-        value.casefold() for value in (row.image, path(row.image), path(row.image).rsplit("/", 1)[-1],
-                                      row.target, row.command, row.action, row.event_id, row.dst_ip,
-                                      row.dst_port, account(row.user)) if value and value != "-"
-    ) for row in rows)
+    projected = {field(expr): value for expr, value in zip(projection, fact) if field(expr)}
+    aliases = {expr["alias"].lower(): field(expr) for expr in projection if expr.get("alias")}
+    constraints = []
+    for expr in groups:
+        name = field(expr)
+        if name is None and expr["class"] == "COLUMN_REF":
+            name = aliases.get(expr["column_names"][-1].lower())
+        if expr["class"] == "CONSTANT":
+            position = expr["value"].get("value")
+            if type(position) is int and 1 <= position <= len(projection):
+                name = field(projection[position - 1])
+        if name not in projected:
+            return False
+        constraints.append((name, projected[name]))
+
+    # Accept only predicates whose membership can be proved for every challenged record.
+    predicates = [query["where_clause"]] if query.get("where_clause") else []
+    while predicates:
+        predicate = predicates.pop()
+        if predicate["type"] == "CONJUNCTION_AND":
+            predicates.extend(predicate["children"])
+            continue
+        if predicate["type"] != "COMPARE_EQUAL":
+            return False
+        left, right = predicate["left"], predicate["right"]
+        if left["class"] == "CONSTANT" and right["class"] == "CONSTANT":
+            if left["value"] != right["value"]:
+                return False
+            continue
+        if right["class"] != "CONSTANT":
+            left, right = right, left
+        if not field(left) or right["class"] != "CONSTANT":
+            return False
+        constraints.append((field(left), right["value"].get("value")))
+
+    behavior = {"action", "image", "command", "target", "event_id", "dst_ip", "dst_port"}
+    return (any(name in behavior and value not in (None, "", "-") for name, value in constraints)
+            and all(getattr(row, name) == value for row in rows for name, value in constraints))
 
 
 def pack_challenges(packet, challenges, challenge_map=None):
@@ -566,6 +616,7 @@ class APTHunterAgent:
         self.max_steps = min(8, max(1, max_steps))
         self.graph, self.storylines = graph, storylines or []
         self.verifier_succeeded = False
+        self.excluded_ids = set()
         self.outliers = []
 
     @contextmanager
@@ -989,7 +1040,7 @@ class APTHunterAgent:
                 hints[i] = item["tactic_ids"]
         route = self.gateway.routes["verdict"]
         if not route:
-            return None, set(), effective_disputed
+            return None, set(), effective_disputed, set()
         primary, *alternates = route
         secondary = next((model for model in alternates if model.name == "hy4"),
                          alternates[0] if alternates else None)
@@ -1011,7 +1062,7 @@ class APTHunterAgent:
                 return read_short_verdict(answer[1].get("content"), body, mapping, hints, return_dropped=True)
             return None, set()
 
-        verdict, _ = vote("verifier", (wire, aliases))
+        verdict, first_dropped = vote("verifier", (wire, aliases))
         selected = {i for node in verdict or [] for i in node.supporting_log_ids}
         positive = high_structure or any(item.get("confidence") == "high" for item in packet["candidate_nodes"])
         def endpoint_hosts(ids):
@@ -1036,20 +1087,23 @@ class APTHunterAgent:
             reserve = self.gateway.reserve_cost(alternate, vote_messages(review_packet[0]), tier="verdict",
                                                 output_tokens=12288, effort=effort)
             if not self.budget.admits_second_vote(0, reserve):
-                return verdict, set(), challenged
+                return verdict, set(), challenged, first_dropped
             with self._stage("audit"):
                 revised, dropped = vote("audit", review_packet, route.index(alternate), effort=effort)
                 if revised is None:
                     self._stage_error("audit")
-                elif not verdict:
-                    return revised, set(), reduced_disputed if verdict is None else challenged
                 else:
+                    accepted = {i for node in revised for i in node.supporting_log_ids}
+                    excluded = dropped | (first_dropped - accepted)
+                    if not verdict:
+                        active = reduced_disputed if verdict is None else challenged
+                        return revised, set(), active, excluded
                     first_only = [replace(node, supporting_log_ids=ids) for node in verdict
                                   if (ids := [i for i in node.supporting_log_ids if i not in challenged and i not in dropped])]
                     merged, _ = reconcile_votes(revised, first_only)
                     _, agreed = reconcile_votes(verdict, revised)
-                    return merged, agreed, challenged
-        return verdict, set(), challenged
+                    return merged, agreed, challenged, excluded
+        return verdict, set(), challenged, first_dropped
 
     def _label_tactics(self, nodes, shown):
         ids = {i for node in nodes for i in node.supporting_log_ids}
@@ -1455,6 +1509,8 @@ class APTHunterAgent:
         return packet, shown
 
     def run(self, alerts, strong, *, retained=(), preceding_login_ids=frozenset()):
+        self.excluded_ids = set()
+        self.verifier_succeeded = False
         strong_ids = {alert.row.log_id for alert in strong}
         clusters = cluster_alerts(alerts, max_clusters=8, strong_ids=strong_ids, diversify=True)
         high_structure = any(a.score >= 6 for a in alerts) or bool(self.graph and (
@@ -1514,11 +1570,12 @@ class APTHunterAgent:
             packet = None
         with self._stage("verifier"):
             try:
-                verdict, agreed, disputed = self._decide(packet, shown, high_structure or high_statistics,
-                    effective_disputed=disputed, challenge_map=challenge_map) if packet else (None, set(), set())
+                verdict, agreed, disputed, excluded = self._decide(packet, shown, high_structure or high_statistics,
+                    effective_disputed=disputed, challenge_map=challenge_map) if packet else (None, set(), set(), set())
             except (TimeoutError, ValueError):
-                verdict, agreed = None, set()
+                verdict, agreed, excluded = None, set(), set()
             self.verifier_succeeded = verdict is not None
+            self.excluded_ids = excluded
             if verdict is None:
                 self._stage_error("verifier")
 
@@ -1547,7 +1604,7 @@ class APTHunterAgent:
                        if (ids := [i for i in node.supporting_log_ids if i not in claimed])]
         standalone = {i for node in retained for i in node.supporting_log_ids}
         nodes = resolve(self.graph, [*supplements, *verdict], strong_ids | standalone,
-                        agreed=agreed, challenged=disputed, fallback=fallback, check=self.budget.check,
+                        agreed=agreed, challenged=disputed, excluded=excluded, fallback=fallback, check=self.budget.check,
                         preceding_login_ids=preceding_login_ids)
         remaining = self.budget.remaining_time(True)
         counters = self.budget.counters
